@@ -6,16 +6,39 @@ const POLICY_LABEL = {
   batch_first: "批任务先用（缩图 FIFO 优先）",
 };
 const TYPE_LABEL = { preview: "在线预览", thumb: "批量缩图" };
+// 与后端 app.simulator.DETAIL_PAGE_SIZE 保持一致：长试跑单页最多 200 个周期。
+const DETAIL_PAGE_SIZE = 200;
 
 const state = {
   tasks: [],
   profiles: [],
   result: null,
+  // 最近一次成功试跑的归一化提交载荷；长试跑分页必须复用同一份任务与方案。
+  lastPayload: null,
+  // 长试跑分页状态：profile_id -> { offset, limit, loading, run(窗口结果) }
+  detailPages: new Map(),
   seq: 0,
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+function isLongRun(run) {
+  return Boolean(run && run.detail && run.detail.truncated);
+}
+
+function pageState(run) {
+  const key = run.profile.id;
+  if (!state.detailPages.has(key)) {
+    state.detailPages.set(key, {
+      offset: run.detail.offset || 0,
+      limit: run.detail.page_size || DETAIL_PAGE_SIZE,
+      loading: false,
+      run, // 首响即第一页（窗口 0..200）
+    });
+  }
+  return state.detailPages.get(key);
+}
 
 function esc(value) {
   return String(value ?? "")
@@ -205,6 +228,7 @@ async function runSimulation({ scroll = true } = {}) {
     if (!resp.ok) {
       throw new Error(data.error || `服务返回 ${resp.status}`);
     }
+    state.lastPayload = payload;
     state.result = data;
     renderResults(data);
     status.classList.remove("busy");
@@ -266,7 +290,6 @@ function renderVerdicts(data) {
     const s = run.summary;
     const letter = p.id === "A" ? "A" : p.id === "B" ? "B" : String(i + 1);
     const cls = i === 1 ? "plan-b" : "";
-    const prevOk = s.preview_timeout === 0 && s.preview_capped === 0;
     let headline;
     if (s.preview_capped > 0) {
       headline = `<span class="v-bad">${s.preview_capped} 个预览在模拟上限内未完成</span>`;
@@ -278,9 +301,17 @@ function renderVerdicts(data) {
     } else {
       headline = `<span class="v-good">全部 ${s.preview_total} 个预览按时完成</span>`;
     }
-    const slowText = s.thumb_slowdown_ms === null
-      ? "—"
-      : `<span class="v-warn">+${fmtNum(s.thumb_slowdown_ms)} ms（+${s.thumb_slowdown_pct}%）</span>`;
+    let slowText;
+    if (s.thumb_starved) {
+      slowText = `<span class="v-bad">不可得</span><span class="muted">（硬预留占满额度，缩图无法完工）</span>`;
+    } else if (s.thumb_slowdown_ms === null) {
+      slowText = "—";
+    } else {
+      slowText = `<span class="v-warn">+${fmtNum(s.thumb_slowdown_ms)} ms（+${s.thumb_slowdown_pct}%）</span>`;
+    }
+    const makespanText = s.thumb_makespan_ms === null
+      ? `<span class="v-bad">不可得</span>`
+      : fmtMs(s.thumb_makespan_ms);
     return `
       <div class="verdict ${cls}">
         <h3><span class="pe-letter ${i === 0 ? "a" : "b"}" style="width:24px;height:24px;border-radius:7px;font-size:13px">${letter}</span>${esc(p.name)}</h3>
@@ -288,7 +319,7 @@ function renderVerdicts(data) {
         <div class="v-lines">
           <div class="v-line"><span class="v-k">预览：</span>${headline}</div>
           <div class="v-line"><span class="v-k">缩图完成：</span><span class="v-v">${s.thumb_done}/${s.thumb_total}</span>
-            <span class="v-k">最晚 ${fmtMs(s.thumb_makespan_ms)}，无限制基线 ${fmtMs(s.baseline_thumb_makespan_ms)}</span></div>
+            <span class="v-k">最晚 ${makespanText}，无限制基线 ${fmtMs(s.baseline_thumb_makespan_ms)}</span></div>
           <div class="v-line"><span class="v-k">额度拖慢缩图：</span>${slowText}</div>
           <div class="v-line"><span class="v-k">额度耗尽停跑：</span><span class="v-v ${s.throttled_ms > 0 ? "v-bad" : "v-good"}">${fmtMs(s.throttled_ms)}</span><span class="muted">（${s.throttle_interval_count} 段）</span></div>
         </div>
@@ -343,7 +374,9 @@ function renderCompareTable(data) {
     },
     {
       label: "缩图批量完成时刻",
-      cells: (r) => fmtMs(r.summary.thumb_makespan_ms),
+      cells: (r) => r.summary.thumb_makespan_ms === null
+        ? '<span class="pill pill-bad">不可得</span>'
+        : fmtMs(r.summary.thumb_makespan_ms),
     },
     {
       label: "无额度限制基线完成",
@@ -354,6 +387,9 @@ function renderCompareTable(data) {
       label: "额度导致的缩图额外耗时",
       cells: (r) => {
         const s = r.summary;
+        if (s.thumb_starved) {
+          return '<span class="pill pill-bad">不可得（无法完工）</span>';
+        }
         if (s.thumb_slowdown_ms === null) return "—";
         return `<span class="${s.thumb_slowdown_ms > 0 ? "delta-extra" : ""}">+${fmtNum(s.thumb_slowdown_ms)} ms（+${s.thumb_slowdown_pct}%）</span>`;
       },
@@ -383,18 +419,35 @@ function renderCompareTable(data) {
   }).join("");
 }
 
-function renderGantt(run, chartEnd) {
+function chartViewport(run) {
+  // 常规试跑：视口覆盖整个仿真；长试跑：视口=当前明细窗口的时间范围。
+  if (isLongRun(run) && run.detail.window_start_ms !== undefined
+      && run.detail.window_end_ms !== undefined) {
+    return {
+      start: run.detail.window_start_ms,
+      end: run.detail.window_end_ms,
+      windowed: true,
+    };
+  }
+  return { start: 0, end: computeChartEnd({ runs: [run] }), windowed: false };
+}
+
+function renderGantt(run) {
   const p = run.profile;
   const P = p.period_ms;
-  const pct = (t) => `${(t / chartEnd) * 100}%`;
-  const widthPct = (s, e) => Math.max(((e - s) / chartEnd) * 100, 0.35);
+  const vp = chartViewport(run);
+  const span = Math.max(1, vp.end - vp.start);
+  const pct = (t) => `${((t - vp.start) / span) * 100}%`;
+  const widthPct = (s, e) => Math.max(((e - s) / span) * 100, 0.35);
+  const inView = (t) => t >= vp.start && t <= vp.end;
 
-  const ticks = niceTicks(chartEnd);
+  const ticks = niceTicks(span).map((v) => vp.start + v);
   const axisTicks = ticks.map((v) =>
     `<span class="axis-tick" style="left:${pct(v)}">${fmtNum(v)}</span>`).join("");
 
   const boundaryLines = [];
-  for (let b = P; b < chartEnd; b += P) {
+  const firstBoundary = Math.ceil(vp.start / P) * P;
+  for (let b = firstBoundary; b < vp.end; b += P) {
     boundaryLines.push(`<div class="track-gridline" style="left:${pct(b)}"></div>`);
   }
 
@@ -403,35 +456,45 @@ function renderGantt(run, chartEnd) {
   const stripThrottles = run.throttle_intervals.map(([s, e]) =>
     `<div class="strip-throttle" style="left:${pct(s)};width:${widthPct(s, e)}" title="额度耗尽停跑 ${s}–${e} ms（${e - s} ms）"></div>`).join("");
 
-  const rowsHtml = run.tasks.map((t) => {
+  // 甘特图在长试跑分页后用窗口任务（段已裁剪到当前时间窗口）；
+  // 任务表始终用全量 run.tasks，已用 CPU/段数不随翻页变化。
+  const ganttTasks = vp.windowed && Array.isArray(run.window_tasks) && run.window_tasks.length
+    ? run.window_tasks
+    : run.tasks;
+  const rowsHtml = ganttTasks.map((t) => {
     const throttleBands = run.throttle_intervals.map(([s, e]) =>
       `<div class="track-throttle" style="left:${pct(s)};width:${widthPct(s, e)}" title="额度耗尽停跑 ${s}–${e} ms"></div>`).join("");
 
-    const deadlineLine = (t.type === "preview" && t.deadline_ms !== null)
+    const deadlineLine = (t.type === "preview" && t.deadline_ms !== null && inView(t.deadline_ms))
       ? `<div class="track-deadline" style="left:${pct(t.deadline_ms)}" title="截止时刻 ${t.deadline_ms} ms"></div>`
       : "";
 
+    // 长试跑下 segments 已由后端裁剪到窗口内；常规试跑为全量段。
     const bars = t.segments.map(([s, e]) =>
       `<div class="seg-bar ${t.type}" style="left:${pct(s)};width:${widthPct(s, e)}"
          title="${esc(t.name)}｜执行 ${s}–${e} ms（${e - s} ms CPU）"></div>`).join("");
 
     let marker = "";
-    if (t.status === "done" && t.finish_ms !== null) {
+    if (t.status === "done" && t.finish_ms !== null && inView(t.finish_ms)) {
       marker = `<span class="seg-marker done" style="left:${pct(t.finish_ms)}" title="完成时刻 ${t.finish_ms} ms">✓</span>`;
-    } else if (t.status === "timeout" && t.timeout_ms !== null) {
-      marker = `<span class="seg-marker timeout" style="left:${pct(t.timeout_ms)}" title="${t.name} 于截止时刻 ${t.timeout_ms} ms 超时停止">◆</span>`;
-    } else if (t.status === "capped") {
-      marker = `<span class="seg-marker timeout" style="left:${pct(t.finish_ms ?? chartEnd)}" title="超出模拟安全上限">?</span>`;
+    } else if (t.status === "timeout" && t.timeout_ms !== null && inView(t.timeout_ms)) {
+      marker = `<span class="seg-marker timeout" style="left:${pct(t.timeout_ms)}" title="${esc(t.name)} 于截止时刻 ${t.timeout_ms} ms 超时停止">◆</span>`;
+    } else if (t.status === "capped" && !vp.windowed) {
+      const starved = t.cap_reason === "hard_reserve_starvation";
+      const reason = starved ? "硬预留占满额度，缩图无法完工" : "超出模拟安全预算，模拟截断";
+      const at = starved ? vp.end : (t.finish_ms ?? vp.end);
+      marker = `<span class="seg-marker ${starved ? "starved" : "timeout"}" style="left:${pct(at)}" title="${reason}">${starved ? "⛔" : "?"}</span>`;
     }
 
     const dlText = t.type === "preview" ? ` · 截止 ${fmtNum(t.deadline_ms)}` : "";
+    const totalSegs = t.segment_count ?? t.segments.length;
     return `
       <div class="gantt-row">
         <div class="gantt-label">
           <div class="gl-name">
             <span class="row-type-tag tag-${t.type}">${t.type === "preview" ? "预览" : "缩图"}</span>${esc(t.name)}
           </div>
-          <div class="gl-meta">${esc(t.id)} · 到达 ${fmtNum(t.arrive_ms)} · CPU ${fmtNum(t.cpu_ms)}${dlText}</div>
+          <div class="gl-meta">${esc(t.id)} · 到达 ${fmtNum(t.arrive_ms)} · CPU ${fmtNum(t.cpu_ms)}${dlText}${vp.windowed ? ` · 共 ${fmtNum(totalSegs)} 段` : ""}</div>
         </div>
         <div class="gantt-track">
           ${boundaryLines.join("")}
@@ -443,8 +506,13 @@ function renderGantt(run, chartEnd) {
       </div>`;
   }).join("");
 
+  const viewNote = vp.windowed
+    ? `<div class="alert alert-info gantt-view-note">长试跑：甘特图只展示当前窗口 <b>${fmtNum(vp.start)}–${fmtNum(vp.end)} ms</b>（周期 #${run.periods[0]?.index ?? 0} 起 ${run.periods.length} 个）；用下方分页切换范围，任务终态与汇总始终是全量。</div>`
+    : "";
+
   return `
     <div class="gantt">
+      ${viewNote}
       <div class="gantt-scroll">
         <div class="gantt-inner">
           <div class="gantt-axis-row">
@@ -472,7 +540,10 @@ function renderGantt(run, chartEnd) {
 function statusBadge(t) {
   if (t.status === "done") return `<span class="status-badge status-done">✓ 完成</span>`;
   if (t.status === "timeout") return `<span class="status-badge status-timeout">◆ 超时停止</span>`;
-  return `<span class="status-badge status-capped">? 模拟截断</span>`;
+  if (t.cap_reason === "hard_reserve_starvation") {
+    return `<span class="status-badge status-starved" title="硬预留占满每周期全部额度，缩图在任何周期都分不到 CPU">⛔ 无法完工（硬预留占满额度）</span>`;
+  }
+  return `<span class="status-badge status-capped" title="超出仿真安全预算仍未完成">? 模拟截断</span>`;
 }
 
 function outcomeCell(t) {
@@ -489,18 +560,26 @@ function outcomeCell(t) {
   if (t.status === "timeout") {
     return `<td class="num"><span class="delta-late">${fmtMs(t.timeout_ms)}</span><div class="muted">恰在截止时刻停止</div></td>`;
   }
-  return `<td class="num muted">未完成（剩 ${fmtNum(t.remaining_ms)} ms）</td>`;
+  const reason = t.cap_reason === "hard_reserve_starvation"
+    ? "硬预留占满额度，无法完工"
+    : "未完成";
+  return `<td class="num muted">${reason}（剩 ${fmtNum(t.remaining_ms)} ms）</td>`;
 }
 
 function renderTaskTable(run) {
   const rows = run.tasks.map((t) => {
-    const baseExtra = (t.type === "thumb" && t.status === "done" && t.baseline_finish_ms !== null)
-      ? t.finish_ms - t.baseline_finish_ms
-      : null;
-    const extraCell = baseExtra === null
-      ? `<td class="num muted">—</td>`
-      : `<td class="num"><span class="${baseExtra > 0 ? "delta-extra" : ""}">${baseExtra > 0 ? "+" : ""}${fmtNum(baseExtra)} ms</span></td>`;
-    const segCount = t.segments.length;
+    let extraCell;
+    if (t.cap_reason === "hard_reserve_starvation") {
+      extraCell = `<td class="num"><span class="delta-late">不可得</span><div class="muted">无法完工</div></td>`;
+    } else {
+      const baseExtra = (t.type === "thumb" && t.status === "done" && t.baseline_finish_ms !== null)
+        ? t.finish_ms - t.baseline_finish_ms
+        : null;
+      extraCell = baseExtra === null
+        ? `<td class="num muted">—</td>`
+        : `<td class="num"><span class="${baseExtra > 0 ? "delta-extra" : ""}">${baseExtra > 0 ? "+" : ""}${fmtNum(baseExtra)} ms</span></td>`;
+    }
+    const segCount = t.segment_count ?? t.segments.length;
     return `
       <tr>
         <td><span class="row-type-tag tag-${t.type}">${TYPE_LABEL[t.type]}</span>${esc(t.name)}<div class="muted" style="font-size:11px;font-family:var(--mono)">${esc(t.id)}</div></td>
@@ -528,6 +607,10 @@ function renderTaskTable(run) {
 }
 
 function renderPeriodsBox(run) {
+  const d = run.detail;
+  const rangeTitle = d.truncated && run.periods.length
+    ? `窗口周期 #${run.periods[0].index}–#${run.periods[run.periods.length - 1].index}（共 ${fmtNum(d.period_count)} 个）`
+    : `共 ${run.periods.length} 个周期`;
   const rows = run.periods.map((per) => {
     const prevW = (100 * per.preview_used_ms / per.quota_ms);
     const thumbW = (100 * per.thumb_used_ms / per.quota_ms);
@@ -544,27 +627,75 @@ function renderPeriodsBox(run) {
   }).join("");
   return `
     <div class="detail-box">
-      <h4>逐周期额度使用（蓝=预览，橙=缩图；条宽按本周期额度 Q 归一）</h4>
-      <div class="box-body">${rows || '<div class="empty-note">没有产生任何周期记账</div>'}</div>
+      <h4>逐周期额度使用（蓝=预览，橙=缩图；条宽按本周期额度 Q 归一）<div class="box-sub">${rangeTitle}</div></h4>
+      <div class="box-body">${rows || '<div class="empty-note">该窗口没有产生任何周期记账</div>'}</div>
     </div>`;
 }
 
 function renderThrottleBox(run) {
+  const d = run.detail;
+  const totalMs = run.summary.throttled_ms;
+  const windowCount = d.truncated ? (d.throttle_interval_count_window ?? run.throttle_intervals.length)
+    : run.throttle_intervals.length;
+  const rangeTitle = d.truncated
+    ? `窗口内 ${windowCount} 段（全程合计 ${fmtNum(d.throttle_interval_count_total)} 段 / ${fmtNum(totalMs)} ms）`
+    : `合计 ${fmtNum(totalMs)} ms`;
   const items = run.throttle_intervals.length
     ? run.throttle_intervals.map(([s, e], i) => `
         <div class="throttle-item">
           <span>停跑段 ${i + 1}：<span class="th-range">[${fmtNum(s)}, ${fmtNum(e)}) ms</span></span>
           <span>停 ${fmtNum(e - s)} ms</span>
         </div>`).join("")
-    : '<div class="empty-note">本组方案额度没有用满，未出现额度耗尽停跑时段。</div>';
+    : '<div class="empty-note">本窗口内额度没有用满，未出现额度耗尽停跑时段。</div>';
   return `
     <div class="detail-box">
-      <h4>额度耗尽后停跑的时段（合计 ${fmtNum(run.summary.throttled_ms)} ms）</h4>
+      <h4>额度耗尽后停跑的时段<div class="box-sub">${rangeTitle}</div></h4>
       <div class="box-body">${items}</div>
     </div>`;
 }
 
-function renderRunPanels(data, chartEnd) {
+function renderDetailPager(run) {
+  if (!isLongRun(run)) return "";
+  const d = run.detail;
+  const page = state.detailPages.get(run.profile.id);
+  const offset = page ? page.offset : d.offset;
+  const total = d.period_count;
+  const pageSize = d.page_size || DETAIL_PAGE_SIZE;
+  const curStart = offset;
+  const curEnd = Math.min(offset + pageSize, total);
+  const hasPrev = offset > 0;
+  const hasNext = offset + pageSize < total;
+  const loading = page && page.loading;
+  const pid = esc(run.profile.id);
+  return `
+    <div class="detail-pager" data-pager-for="${pid}">
+      <div class="pager-info">
+        长试跑共 <b>${fmtNum(total)}</b> 个周期，当前显示
+        <b>#${fmtNum(curStart)}–#${fmtNum(Math.max(curStart, curEnd - 1))}</b>
+        （每次最多 ${pageSize} 个）
+      </div>
+      <div class="pager-btns">
+        <button type="button" class="btn btn-ghost" data-page="first" ${hasPrev && !loading ? "" : "disabled"}>« 最前</button>
+        <button type="button" class="btn btn-ghost" data-page="prev" ${hasPrev && !loading ? "" : "disabled"}>‹ 上一页</button>
+        <span class="pager-pos">${loading ? "加载中…" : `第 ${Math.floor(offset / pageSize) + 1} / ${Math.ceil(total / pageSize)} 页`}</span>
+        <button type="button" class="btn btn-ghost" data-page="next" ${hasNext && !loading ? "" : "disabled"}>下一页 ›</button>
+        <button type="button" class="btn btn-ghost" data-page="last" ${hasNext && !loading ? "" : "disabled"}>最后 »</button>
+      </div>
+    </div>`;
+}
+
+function guardNoteFor(run) {
+  const s = run.summary;
+  if (s.thumb_starved) {
+    return `<div class="alert alert-warn" style="margin:12px 0 0">硬预留占满每周期全部额度：缩图在任何周期都分不到 CPU，<b>无法完工</b>；整批完工时刻与额度导致的额外耗时标记为“不可得”，无限制基线时刻仅作对照。</div>`;
+  }
+  if (s.capped) {
+    return `<div class="alert alert-error" style="margin:12px 0 0">部分任务触及仿真安全预算仍未完成（状态“模拟截断”）。请减小任务 CPU 量或放宽额度后重试。</div>`;
+  }
+  return "";
+}
+
+function renderRunPanels(data) {
   const host = $("#run-panels");
   host.innerHTML = data.runs.map((run, i) => {
     const p = run.profile;
@@ -579,23 +710,27 @@ function renderRunPanels(data, chartEnd) {
       s.preview_timeout > 0
         ? `<span class="chip chip-bad">预览超时 <b>${s.preview_timeout}</b> 个</span>`
         : `<span class="chip chip-ok">预览全部按时 <b>${s.preview_done}/${s.preview_total}</b></span>`,
-      s.thumb_slowdown_pct !== null
-        ? `<span class="chip chip-warn">缩图较慢 <b>+${s.thumb_slowdown_pct}%</b></span>`
-        : "",
+      s.thumb_starved
+        ? `<span class="chip chip-bad">缩图无法完工 <b>${s.thumb_done}/${s.thumb_total}</b></span>`
+        : (s.thumb_slowdown_pct !== null
+            ? `<span class="chip chip-warn">缩图较慢 <b>+${s.thumb_slowdown_pct}%</b></span>`
+            : ""),
       s.throttled_ms > 0 ? `<span class="chip chip-bad">停跑 <b>${fmtNum(s.throttled_ms)}</b> ms</span>` : "",
+      isLongRun(run) ? `<span class="chip">长试跑 <b>${fmtNum(run.detail.period_count)}</b> 个周期</span>` : "",
     ].join("");
 
-    const guardNote = s.capped
-      ? `<div class="alert alert-error" style="margin:12px 0 0">部分任务触及仿真安全上限仍未完成（状态“模拟截断”）。请减小任务 CPU 量或放宽额度后重试。</div>`
-      : "";
+    const subText = isLongRun(run)
+      ? `同一批 ${data.tasks.length} 个任务；本组为长试跑，甘特图与下方明细按周期窗口展示（每页最多 ${run.detail.page_size} 个周期），汇总对比为全量口径。`
+      : `同一批 ${data.tasks.length} 个任务；时间轴覆盖整个仿真过程。`;
 
     return `
       <section class="run-panel" id="panel-${esc(p.id)}">
         <h2><span class="pe-letter ${i === 0 ? "a" : "b"}">${letter}</span>${esc(p.name)}</h2>
-        <p class="rp-sub">同一批 ${data.tasks.length} 个任务；时间轴与另一组方案使用统一量程（${fmtNum(chartEnd)} ms），便于横向比较。</p>
+        <p class="rp-sub">${subText}</p>
         <div class="chip-row">${chips}</div>
-        ${renderGantt(run, chartEnd)}
-        ${guardNote}
+        ${renderDetailPager(run)}
+        ${renderGantt(run)}
+        ${guardNoteFor(run)}
         ${renderTaskTable(run)}
         <div class="detail-grid">
           ${renderPeriodsBox(run)}
@@ -606,11 +741,71 @@ function renderRunPanels(data, chartEnd) {
 }
 
 function renderResults(data) {
+  state.result = data;
+  state.detailPages = new Map();
+  data.runs.forEach((run) => {
+    if (isLongRun(run)) {
+      // 首响的任务段已裁剪到首窗：复制一份给甘特图窗口视图，原 run.tasks
+      // 同时作为任务表数据源（终态/已用 CPU/段数为全量字段，段仅窗口内）。
+      run.window_tasks = run.tasks.map((t) => ({ ...t, segments: [...t.segments] }));
+      pageState(run);
+    }
+  });
   $("#summary-card").hidden = false;
   renderVerdicts(data);
   renderCompareTable(data);
-  const chartEnd = computeChartEnd(data);
-  renderRunPanels(data, chartEnd);
+  renderRunPanels(data);
+}
+
+/* ---------------------------------------------------------------------------
+ * 长试跑分页：明细按方案 + 周期范围加载，复用本次提交的任务与方案
+ * ------------------------------------------------------------------------- */
+
+async function loadDetailPage(run, action) {
+  const page = pageState(run);
+  if (page.loading) return;
+  const d = run.detail;
+  const pageSize = d.page_size || DETAIL_PAGE_SIZE;
+  const total = d.period_count;
+  let offset;
+  if (action === "first") offset = 0;
+  else if (action === "prev") offset = Math.max(0, page.offset - pageSize);
+  else if (action === "last") offset = Math.max(0, (Math.ceil(total / pageSize) - 1) * pageSize);
+  else offset = page.offset + pageSize; // next
+  if (offset < 0 || offset >= total) return;
+
+  page.loading = true;
+  renderRunPanels(state.result);
+  try {
+    const resp = await fetch("/api/simulate/detail", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tasks: state.lastPayload.tasks,
+        profiles: state.lastPayload.profiles,
+        profile_id: run.profile.id,
+        offset,
+        limit: pageSize,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || `服务返回 ${resp.status}`);
+    page.offset = offset;
+    page.run = data;
+    // 只更新窗口内的明细视图（周期/停跑/甘特段）；任务表、汇总、终态必须
+    // 保持首响的全量口径，不能被裁剪后的窗口任务覆盖。
+    const target = state.result.runs.find((r) => r.profile.id === run.profile.id);
+    target.periods = data.periods;
+    target.throttle_intervals = data.throttle_intervals;
+    target.window_tasks = data.tasks; // 甘特图专用：段已裁剪到窗口
+    target.detail = { ...target.detail, ...data.detail };
+    page.loading = false;
+    renderRunPanels(state.result);
+  } catch (err) {
+    page.loading = false;
+    setFormError(`明细加载失败：${err.message || err}`);
+    renderRunPanels(state.result);
+  }
 }
 
 /* ---------------------------------------------------------------------------
@@ -694,6 +889,16 @@ function bindEditorEvents() {
 
   $("#run-btn").addEventListener("click", () => runSimulation());
   $("#rerun-btn").addEventListener("click", () => runSimulation());
+
+  // 长试跑分页按钮（事件委托，面板每次翻页都会整体重渲染）。
+  $("#run-panels").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-page]");
+    if (!btn || btn.disabled) return;
+    const panel = e.target.closest(".run-panel");
+    if (!panel || !state.result) return;
+    const run = state.result.runs.find((r) => `panel-${r.profile.id}` === panel.id);
+    if (run && isLongRun(run)) loadDetailPage(run, btn.dataset.page);
+  });
 }
 
 async function loadDefaults() {

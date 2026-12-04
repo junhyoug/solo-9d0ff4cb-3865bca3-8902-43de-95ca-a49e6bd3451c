@@ -8,6 +8,11 @@
 - 两类任务**共享每周期额度**，用满就停跑等下一周期，**已算进度跨周期保留**；
 - 预览到截止时刻还没完成就**在该时刻终止**，**已用掉的额度照扣**；
 - 策略可切换：**给预览留额度**（EDF 优先 + 每周期硬预留 R）或**让批任务先用**（缩图 FIFO 严格优先）；
+- 长试跑（逐周期明细超过 200 个周期，例如周期 1ms 的十几万周期场景）首屏
+  先给**整轮对照与全量汇总**，逐周期/停跑/执行段**按方案与周期范围分页**
+  查看，每页最多 200 个周期；切换范围始终复用该次提交的同一批任务与方案；
+- 硬预留占满整周期额度（`R=Q`）时缩图在任何周期都分不到 CPU，页面明确
+  标注**无法完工**，整批完工时刻与额外耗时显示为**不可得**；
 - 逐项显示每个任务的**完成 / 超时时刻**，甘特图与时间带上**标出额度耗尽后停跑的时段**、周期边界与预览截止线，并给出两组对比和相对“无限额度基线”的缩图变慢百分比。
 
 ## 快速开始（Docker Compose，推荐）
@@ -81,6 +86,16 @@ python -m app.web            # 或 flask --app app.web run --debug
   已执行 CPU 照常计入周期用量；恰好在截止时刻完成算按时。
 - 每组方案附带一次**同任务、同策略顺序、无限额度**的基线仿真，
   缩图完成时刻之差即限额导致的额外耗时。
+- **迭代预算按输入工作量推导**（不再有固定 10 万次迭代上限）：只要方案能
+  给缩图分到 CPU，有限批次就一定跑到完工，不会被安全上限提前截断；预算
+  仅作防死循环兜底。硬预留占满额度这类**结构上无法完工**的场景，未完成
+  缩图状态为 `capped`、`cap_reason=hard_reserve_starvation`，汇总里
+  `thumb_makespan_ms / thumb_slowdown_ms` 为 `null`（页面对应显示“不可得”）。
+- **长试跑分页**：某方案完整周期数超过 200 时，`POST /api/simulate` 首响
+  只带首轮 200 个周期的明细（`detail.truncated=true`、`period_count` 给总数），
+  汇总/任务终态/整轮对比仍是全量；其余范围用 `POST /api/simulate/detail`
+  按 `profile_id + offset + limit` 拉取。周期数 ≤200 时响应结构与旧版完全
+  一致（`detail.truncated=false`、`periods` 全量返回）。
 - 模型不含调度开销、IO/解码、内存与网络；用于限额档位的**相对比较**，
   不替代真实压测。
 
@@ -114,15 +129,34 @@ python -m app.web            # 或 flask --app app.web run --debug
 `policy` 取 `preview_reserve` 或 `batch_first`；API 支持 1–4 组方案，
 页面固定两组。响应 `runs[]` 中每个方案含：
 
-- `tasks[]`：`status`（`done`/`timeout`/`capped`）、`finish_ms`、
-  `timeout_ms`、`executed_ms`、`remaining_ms`、`segments`（合并后的执行区间）、
+- `tasks[]`：`status`（`done`/`timeout`/`capped`）、`cap_reason`
+  （`capped` 时为 `hard_reserve_starvation` / `iteration_guard` /
+  `time_guard`）、`finish_ms`、`timeout_ms`、`executed_ms`、
+  `remaining_ms`、`segment_count`、`segments`（合并后的执行区间）、
   `baseline_finish_ms`；
 - `throttle_intervals`：额度耗尽停跑区间 `[[start,end), ...]`；
 - `periods[]`：逐周期 `used_ms / preview_used_ms / thumb_used_ms /
   throttle_ms / utilization_pct`；
-- `summary`：预览/缩图达标与超时计数、缩图 makespan 与基线、变慢百分比、
-  停跑总时长等；
-- 顶层 `comparison` 为两组的扁平对比指标。
+- `summary`：预览/缩图达标与超时计数、`thumb_starved`、缩图 makespan 与
+  基线、变慢百分比、停跑总时长等；无法完工时 makespan/变慢为 `null`；
+- `detail`：`truncated`、`period_count`（总周期数）、`page_size`(200)、
+  `offset/limit`；顶层 `comparison` 为两组的扁平对比指标。
+
+### `POST /api/simulate/detail`（长试跑分页）
+
+请求体在试跑提交内容（`tasks`/`profiles`，与该次试跑完全一致）之外附带：
+
+```json
+{ "tasks": [...], "profiles": [...],
+  "profile_id": "A", "offset": 200, "limit": 200 }
+```
+
+- 单页 `limit` 必须在 `1..200`，`offset` 不能为负、不能超过总周期数，
+  否则返回 400 中文错误；
+- 响应为单个方案的 run：`periods[]` 是窗口内周期（最多 200 个），
+  `tasks[].segments` 与 `throttle_intervals` 按窗口时间范围相交裁剪，
+  `summary`/任务终态仍是全量；`detail` 另带 `has_next/has_prev/
+  next_offset/prev_offset/window_start_ms/window_end_ms`。
 
 校验失败返回 `400 {"error": "中文原因"}`。示例：
 
@@ -146,7 +180,7 @@ curl -s http://localhost:8000/api/defaults | curl -s -X POST \
 │   ├── web.py              # Flask 路由：/、/api/health、/api/defaults、/api/simulate
 │   ├── templates/index.html
 │   └── static/{app.js,style.css}
-├── tests/test_simulator.py # 12 个用例：跨周期、超时、策略、预留、60 例随机等价、API
+├── tests/test_simulator.py # 27 个用例：跨周期、超时、策略、预留、长试跑完工、分页、饥饿语义、60 例随机等价、API
 ├── scripts/run_tests.sh
 └── docs/VERIFICATION.md    # 实测结果与余项
 ```
@@ -159,7 +193,7 @@ bash scripts/run_tests.sh
 # 或：python3 -m unittest discover -s tests -v
 ```
 
-实测 12 个用例全部通过；关键实测数字、jsdom 前端冒烟与对照实验见
+实测 27 个用例全部通过；关键实测数字、jsdom 前端冒烟与对照实验见
 [`docs/VERIFICATION.md`](docs/VERIFICATION.md)。
 
 ## 已知边界 / 余项
@@ -169,4 +203,6 @@ bash scripts/run_tests.sh
 - 仿真为确定性毫秒模型，未建模真实调度/IO 开销；结论用于档位相对比较。
 - 硬预留为“不借用”保守口径；如需“预留可被批任务借用、预览到达再抢占”
   等更细策略，可在引擎中扩展。
+- 长试跑分页为请求内重新确定性试跑（引擎无随机数、结果严格一致），未做
+  服务端会话缓存；超大周期数翻页每次约 2–3 秒，与单次试跑同量级。
 - 页面固定两组方案编辑卡（API 已支持最多 4 组），暂无结果导出/存档。

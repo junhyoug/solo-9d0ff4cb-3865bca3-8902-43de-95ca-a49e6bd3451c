@@ -1,141 +1,172 @@
 # 核对与实测记录（VERIFICATION）
 
-日期：2026-12-04
+日期：2026-12-04（修复“试跑提前截断”并新增长试跑分页、硬预留不可完工语义）
+
+## 0. 本次修复的问题与结论
+
+**问题复现**：6 个缩图任务同时在 0ms 到达、各需 20000 CPU ms，两组方案
+额度都等于周期（Q=P，即不限速），周期分别为 1ms 与 1000ms。修复前
+P=1000 组 6/6 完工，而 P=1 组只报完成 5 个——第 6 个在仿真时间 100000ms
+处被引擎里写死的 `MAX_LOOP_ITERATIONS=100_000` 安全上限标记为 capped。
+
+**根因**：固定 10 万次迭代上限与输入规模无关。P=1 下每 1ms 就是一个周期，
+120000ms 的总工作量需要 120001 次主循环迭代，合法的有限批次被提前截断。
+
+**修复结论（实测）**：同一场景修复后两组方案均 **6/6 完工、批量完成时刻
+均为 120000ms、无停跑**；P=1 组实际迭代 120001 次，落在按工作量推导的
+迭代预算 721120 之内。
 
 ## 1. 环境
 
 | 项 | 本沙箱实际情况 |
 | --- | --- |
 | OS | Debian GNU/Linux 12 (bookworm)，内核 6.8 |
-| Python | 3.11.2（用户态 venv：`/tmp/venv`，装 Flask 3.1.3、gunicorn 27.0.1，与 `requirements.txt` 一致） |
-| Node | v22.23.4 + jsdom 24（用于在无浏览器环境执行真实 `app.js`） |
-| Docker | **本环境没有 docker / docker compose 二进制，也没有 dockerd、root 权限与 CAP_SYS_ADMIN**，因此无法在此沙箱内实际执行 `docker compose up` |
+| Python | 3.11.2（用户态安装于 `/tmp/pyuser`：Flask 3.1.3、gunicorn 27.0.1，与 `requirements.txt` 一致） |
+| Node | v22.23.4 + jsdom 24（装于 `/tmp/jsdom-test`，用于无浏览器执行真实 `app.js`） |
+| Docker | **无 docker / docker compose 二进制、无 dockerd 与 root 权限**，无法在此沙箱实跑 `docker compose up`；Compose YAML 已用 PyYAML 静态解析，Dockerfile 入口用同版本 gunicorn 本机实跑验证 |
 
-Docker 交付物（`Dockerfile`、`docker-compose.yml`）已做静态核对：Compose YAML 用 PyYAML 解析通过；镜像启动命令 `gunicorn ... app.web:app` 已用同一版本 gunicorn 在本机实跑验证（见下）。在装有 Docker 的机器上执行 `docker compose up --build` 即可启动（见 README）。
+## 2. 自动化测试：27 个用例全部通过
 
-## 2. 自动化测试：12 个用例全部通过
+命令：`PYTHONUSERBASE=/tmp/pyuser python3 -m unittest discover -s tests -v`
+结果：`Ran 27 tests in 23.8s — OK`。
 
-命令：
+相对修复前 12 个用例，新增 15 个，分布在四个新测试类与扩展用例中：
 
-```bash
-PYTHON=/tmp/venv/bin/python bash scripts/run_tests.sh
-# 等价于：/tmp/venv/bin/python -m unittest discover -s tests -v
-```
+- `LongRunCompletionTests`（5 个）：题目场景 P=1/P=1000 均 6/6 完工且终态
+  一致；迭代预算覆盖输入上限；极端重节流（Q=1/P=60000、仿真约 12 亿 ms）
+  仍跑到完工；人为把预算压到 1 时兜底原因是 `iteration_guard`。
+- `DetailPagingTests`（7 个）：首响分页但汇总/终态全量；翻页完整覆盖且
+  与全量跑逐字段一致；执行段按时间窗口裁剪；停跑段按时间（非下标）过滤；
+  大场景（12 万周期）抽样核对；小场景响应结构不变；分页参数校验。
+- `HardReserveStarvationTests`（2 个）：硬预留占满额度时缩图
+  `cap_reason=hard_reserve_starvation`、executed=0，makespan/变慢为
+  `None`（不可得），无限制基线仍给出参考完工时刻。
+- `ScenarioApiTests` 新增 `test_flask_detail_pagination_and_starvation`：
+  覆盖 `/api/simulate/detail` 的 200 周期上限、翻页、400 校验、内部键不外泄。
+- 随机等价测试的周期抽样加入 **1ms、2ms**（本次 bug 的触发粒度），
+  60 个随机场景与 1ms 逐拍参考实现仍逐任务、逐段、逐停跑区间完全一致。
 
-结果（实测输出）：
+## 3. 修复内容（引擎 / 接口 / 页面）
 
-```
-test_partial_progress_survives_period_boundary ... ok
-test_single_thumb_spans_five_periods_progress_kept ... ok
-test_batch_first_causes_preview_timeout_but_reserve_saves_it ... ok
-test_hard_reserve_caps_batch_per_period ... ok
-test_reserve_all_quota_starves_batch ... ok
-test_completes_exactly_at_deadline_is_on_time ... ok
-test_timeout_at_deadline_charges_used_quota ... ok
-test_timeout_during_throttle_still_killed_at_deadline ... ok
-test_chunk_engine_matches_tick_reference ... ok
-test_default_scenario_runs_both_profiles ... ok
-test_flask_endpoints ... ok
-test_validation_rejects_quota_above_period ... ok
-Ran 12 tests in 3.400s
-OK
-```
+### 3.1 引擎 `app/simulator.py`
 
-其中 `test_chunk_engine_matches_tick_reference` 用**另写的直白 1ms 逐拍参考实现**，对 60 个随机场景（随机任务数/到达/CPU/截止、随机 Q≤P、随机策略与预留）逐任务比对状态、完成/超时时刻、已用 CPU、合并后的执行段以及全部节流区间，**完全一致**。
+1. **删除固定 10 万次迭代上限**，改为 `iteration_budget(total_cpu, n)`
+   按输入工作量推导，预算 `5W + 20N + 2·MAX_TIME_MS + 1000`，文档字符串
+   给出五类迭代的可证明上界（执行块 ≤W、停跑跳 ≤W+N、等待跳 ≤2N、预留
+   空转 ≤2N+MAX_TIME_MS、截止处理 ≤N）。绝对时间兜底从 1e9 提高到 1e12
+   （合法输入最大可能完工时间约 4.8×10^10ms），并区分三种截断原因：
+   `hard_reserve_starvation` / `iteration_guard` / `time_guard`。
+2. **周期记账紧凑化**：`quota_used/thumb_used` 由“每周期一个字典”改为
+   整数数组（下标即周期号），12 万周期的内存占用从约 20MB 字典降到
+   约 2MB 数组；节流毫秒数由嵌套 O(周期×停跑段) 扫描改为线性归并。
+3. **硬预留饥饿语义**：`reserve==quota` 的永久饥饿快路保留，但未完成
+   缩图明确标记 `cap_reason=hard_reserve_starvation`；汇总新增
+   `thumb_starved`，且只要有缩图不可完工，`thumb_makespan_ms` 与
+   `thumb_slowdown_ms/pct` 一律为 `None`（前端显示“不可得”），
+   无限制基线完工时刻照常返回作对照。
+4. **窗口化出参**：新增 `DETAIL_PAGE_SIZE=200`、`_period_window`、
+   `_clip_segments`、`_throttle_window`（停跑段/执行段按时间窗口相交
+   裁剪，因为它们与周期没有一一对应关系）。引擎每组方案只跑一遍，
+   窗口切片复用同一份紧凑记账，不重跑引擎。
 
-### 2.1 跨周期续跑（要求项，已实测）
+### 3.2 HTTP 接口 `app/web.py`
 
-单缩图任务：`arrive=0, cpu=2500ms`，方案 `Q=600ms / P=1000ms`（60% 限额），批任务优先。
+- `POST /api/simulate`：任何方案完整周期数 >200 时，该方案首响只带首轮
+  200 周期明细（`detail.truncated=true`、`period_count` 给总数）；
+  整轮 `comparison`、任务终态、汇总始终全量。周期数 ≤200 时响应结构与
+  旧版完全兼容（全量 `periods`、完整 `segments`）。
+- 新增 `POST /api/simulate/detail`：请求体 = 该次试跑的 tasks/profiles +
+  `profile_id/offset/limit`；`limit` 限 1..200，非法 offset/limit/未知
+  profile_id 一律 400 中文错误；返回窗口内周期、时间裁剪后的停跑段与
+  执行段，以及 `has_next/has_prev/next_offset/prev_offset`。
+- 内部紧凑数据（`_period_rows/_task_rows`）由 `strip_internal` 在
+  jsonify 前统一剥离，测试确认不外泄。
 
-引擎实测：
+### 3.3 页面 `app/static/app.js` + `style.css`
 
-- 完成时刻 **4100ms**，已执行 2500ms，剩余 0；
-- 执行段（进度跨周期保留，逐段续跑）：
-  `[[0,600],[1000,1600],[2000,2600],[3000,3600],[4000,4100]]`
-- 额度耗尽停跑时段：
-  `[[600,1000],[1600,2000],[2600,3000],[3600,4000]]`
-- 逐周期记账 `used = [600,600,600,600,100]`，每周期节流 `[400,400,400,400,0]` ms。
+- 长试跑先展示**整轮对照**（结论卡 + 对比表，全量汇总），方案面板内
+  甘特图、逐周期额度、停跑明细按窗口展示，顶部新增分页器
+  （«最前 / ‹上一页 / 下一页› / 最后»，显示“第 x / 600 页”），
+  每页最多 200 周期；翻页复用 `state.lastPayload`（最近一次成功试跑的
+  归一化提交内容），不换任务与方案。
+- 甘特图在长试跑下按窗口时间范围缩放坐标，窗口外的完成/截止标记不绘制，
+  并显示“长试跑：甘特图只展示当前窗口 …ms”提示。
+- 硬预留饥饿：任务状态徽章“⛔ 无法完工（硬预留占满额度）”、结论卡与
+  对比表的完工时刻/额外耗时显示“不可得”、面板内黄色警告条说明原因。
 
-即 2500ms 工作量按每周期 600ms 额度分到 5 个周期，前 4 个周期各跑满 600 后停等 400ms，第 5 周期跑完剩余 100ms——已算进度没有丢失。
+## 4. 题目场景的实测数字
 
-另有 `arrive=100, cpu=700, Q=300/P=1000` 用例，实测段 `[[100,400],[1000,1300],[2000,2100]]`、完成 2100ms，验证“周期中途到达 + 部分进度跨周期”。
+通过真实 gunicorn（`gunicorn -w 1 -b 127.0.0.1:8000 app.web:app`，
+与 Dockerfile CMD 同一入口）实测：
 
-### 2.2 预览超时与额度照扣（要求项，已实测）
+| 指标 | 方案 A：P=Q=1（120000 周期） | 方案 B：P=Q=1000（120 周期） |
+| --- | --- | --- |
+| 修复前 | **5/6 完工**，第 6 个 capped（10 万迭代上限） | 6/6 完工 |
+| 修复后 | **6/6 完工**，makespan 120000ms | **6/6 完工**，makespan 120000ms |
+| 主循环迭代 | 120001（预算 721120，未触顶） | 121 |
+| 首响携带周期 | 200（`truncated=true`，总 120000） | 120（全量，`truncated=false`） |
+| 停跑段 | 0（Q=P 不限速） | 0 |
 
-- `cpu=500, deadline=300, Q=1000/P=1000`：实测状态 `timeout`，超时时刻 **300ms**；已执行 **300ms**（截止前恰好跑满截止窗口），剩余 200ms 丢弃；执行段 `[[0,300]]`，该周期 `preview_used_ms=300`——**用掉的额度照扣**，且没有任何越过截止的执行段。
-- 边界：`cpu=300, deadline=300` → 完成时刻 300ms，判为按时（完成时刻 ≤ 截止）。
-- 节流中到期：`cpu=1000, deadline=1500, Q=200/P=1000`：执行段 `[[0,200],[1000,1200]]`（共扣 400ms 额度），随后节流 `[1200,2000)` 被截止时刻切成 `[1200,1500]`；任务在 **1500ms 准时超时停止**，没有傻等周期边界。
-- 策略对照（同批两任务：缩图 cpu=1000/arrive0，预览 cpu=400/deadline600，Q=1000/P=1000）：
-  - `batch_first`：缩图独占核到 1000ms，预览在 600ms 超时、**执行 0ms**；
-  - `preview_reserve`（R=0，EDF 预览优先）：预览 `[0,400]` 完成（400 ≤ 600）。
-- 硬预留：`Q=1000/P=1000, R=300`，缩图 1000ms 且 0 到达、预览 500 到达/cpu200/dl1000：实测第一周期缩图用量被严格限制在 `Q-R=700`（段 `[0,500]` 与 `[700,900]`），预览 700ms 完成，缩图跨周期于 1300ms 完成（段再加 `[1000,1300]`）。
+- 长试跑首响整体（两组方案）**61.1 KiB、约 2.5s**；单个分页响应
+  **32.7 KiB、约 2.5s**（引擎请求内确定性重跑，与单次试跑同量级）；
+  默认示例场景 **16.8 KiB、5ms**。进程峰值 RSS 约 92 MiB。
+- 分页实测：offset=200 返回周期 #200–#399、`next_offset=400`；
+  offset=119800 末页 200 行、`has_next=false`；窗口 [119800,120000) 内
+  th-6 执行段裁剪为 `[119800,120000]`。
+- “切换范围仍用该次试跑提交的任务和方案”：把提交任务从 6 个缩图减为
+  5 个再请求同一分页，总周期数随之变为 100000，证明服务端按请求体里的
+  tasks/profiles 重算，不依赖任何服务端会话。
 
-## 3. HTTP 服务冒烟（gunicorn，与 Docker CMD 同一入口）
+## 5. 硬预留占满额度的实测
 
-以 `/tmp/venv/bin/gunicorn -w 1 -b 127.0.0.1:8000 app.web:app` 启动（即 Dockerfile 的 CMD 去掉日志参数、绑定地址不同）：
+场景：预览（cpu=800、截止 500）+ 缩图（cpu=500），Q=100/P=100、
+`preview_reserve`、`reserve=100`（预留=全部额度）。
 
-- `GET /api/health` → 200 `{"status":"ok","service":"preview-cpu-trial"}`
-- `GET /` → 200（6052 字节，中文页面）；`/static/app.js` → 200（30346 字节，`node --check` 语法通过）；`/static/style.css` → 200（18381 字节）
-- `POST /api/simulate`（默认示例）→ 200，连续 3 次耗时 **0.0089 / 0.0048 / 0.0047 s**（远低于 gunicorn 30s 超时）
-- 异常输入均返回 400 与中文错误：非法 JSON、预览缺 `deadline_ms`、`quota > period`（Flask 测试客户端亦覆盖）；未知路由 404
-- gunicorn 日志无应用异常（仅有一条本沙箱 `HOME=/home/node` 不可写导致的 control socket 警告，与应用无关；容器内以 root 运行不存在该问题）
+- 预览在 500ms 超时（已执行 500ms 照扣额度）；预览终态后缩图被标记
+  `capped / hard_reserve_starvation`，`executed_ms=0`；
+- 汇总 `thumb_starved=true`、`thumb_makespan_ms=null`、
+  `thumb_slowdown_ms=null`；顶层 `comparison` 同步为 null；
+- 缩图的无限制基线完工时刻（1000ms）仍返回，页面在“不可得”旁保留对照；
+- 前端 jsdom 冒烟确认：结论卡/对比表出现“不可得”、任务表出现
+  “无法完工”、面板出现黄色警告条。
 
-## 4. 前端真实执行冒烟（jsdom 加载页面 + 真实 API）
+## 6. 前端真实执行冒烟（jsdom 24 + 真实 gunicorn）
 
-用 jsdom 24 加载 `http://127.0.0.1:8000/`，注入 fetch 走本机 gunicorn，执行真实 `app.js`，共 19 项检查全部 PASS、无 window/console 错误，包括：
+脚本 `/tmp/jsdom-test/smoke.js` 加载 `http://127.0.0.1:8000/` 并执行真实
+`app.js`，**25 项检查全部 PASS、无 window/console 错误**，覆盖：
 
-- 首屏自动试跑，渲染 2 个方案面板、对比表 12 个指标行、每面板 12 行任务表（共 24 行）、24 条甘特行；
-- 停跑斜纹带 5 段、预览截止虚线 12 条、完成/超时标记 28 个、逐周期行 15 行；
-- 页面文本含“超时停止”“额度耗尽后停跑的时段”；
-- 交互：点“＋ 添加缩图”→ 编辑表 13 行 → 重跑后结果表每面板 13 行（共 26）；
-- 把方案 A 额度改成 1500（周期 1000）点试跑 → 显示“方案 A：单核容器每周期额度 1500 不能大于周期 1000…”；
-- 方案 A 策略切到“批任务先用”→ 预留输入自动禁用。
+- 默认场景：2 个方案面板、无分页器、对比表 12 行；
+- 题目长试跑：方案 A 出现分页器且显示总周期 120,000、首窗 200 个周期行、
+  甘特窗口提示、汇总 6/6；方案 B（120 周期）无分页器；
+- 分页交互：点“下一页”周期从 #0 跳到 #200、页码“第 2 / 600 页”；
+  “上一页”回到 #0；“最后”到 #119800 且下一页按钮禁用；
+- 硬预留场景：结论卡“不可得”+“硬预留占满额度”、任务表“无法完工”、
+  警告条出现。
 
-（jsdom 不做像素级布局，视觉效果建议在浏览器中打开确认；DOM 结构与数据绑定已验证。）
+（jsdom 不做像素级布局，视觉效果建议在浏览器中过一眼；DOM 结构、
+数据绑定与交互均已验证。）
 
-## 5. 默认示例批次的实测结果（页面打开即跑）
+## 7. HTTP 服务冒烟
 
-默认批次：6 个预览（PV-1..6）+ 6 个缩图（TH-1..6），总预览 CPU 1360ms、缩图 3400ms。
+- `GET /api/health` → 200；`GET /` → 200（中文页面）；
+  `/static/app.js` → 200（39446 字节，`node --check` 通过）；
+  `/static/style.css` → 200（19540 字节）；
+- 分页接口 4 类坏参数（limit=201、offset=-1、未知 profile_id、
+  offset 超界）均返回 400 与对应中文错误；
+- gunicorn 日志无应用异常（仅一条 HOME 不可写导致的 control socket
+  警告，与应用无关，容器内以 root 运行不存在该问题）。
 
-### 方案 A：Q=600 / P=1000（60%），preview_reserve，R=240
+## 8. 仍未覆盖 / 余项
 
-- 预览按时 **3/6**，超时 3：`pv-2`（700 停，已跑 220/260）、`pv-4`（1100 停，已跑 100/320）、`pv-5`（1000 停，到达即遇额度耗尽，已跑 0）；`pv-1@180`、`pv-3@500`、`pv-6@1260` 完成。
-- 缩图 6/6 完成，批量完成时刻 **10180ms**；同策略无限基线 4660ms，**额外 +5520ms（+118.5%）**。
-- 额度耗尽停跑合计 **800ms / 2 段**：`[600,1000]`、`[1600,2000]`（另有预留上限造成的空转时段，不计入“额度耗尽”带，页面周期表可区分）。
-
-### 方案 B：Q=900 / P=1000（90%），batch_first
-
-- 预览 **0/6 按时，6 个全部在各自截止时刻超时**（严格批优先下 3400ms 缩图工作先占核，所有截止 ≤1300ms 的预览等不到 CPU）；
-- 缩图 6/6 完成，批量完成 **3700ms**；同策略无限基线 3400ms，仅 **+300ms（+8.8%）**；
-- 停跑 300ms / 3 段：`[900,1000]`、`[1900,2000]`、`[2900,3000]`。
-
-这组默认值直接呈现了运维关心的权衡：**保守限额+预览预留能救下部分预览，但缩图耗时翻倍；宽松限额+批优先缩图很快，但预览全军覆没。**
-
-## 6. 受控对照实验（同一批任务，引擎直跑）
-
-对照 1：策略固定 `preview_reserve, R=200`，只改额度：
-
-| 方案 | 预览超时 | 超时任务 | 缩图 makespan | 基线 | 变慢 | 停跑 |
-| --- | --- | --- | --- | --- | --- | --- |
-| Q=600/P=1000 | 3 | pv-2,pv-4,pv-5 | 9260 | 4660 | +4600 (+98.7%) | 800ms/2段 |
-| Q=800/P=1000 | 2 | pv-4,pv-5 | 6460 | 4660 | +1800 (+38.6%) | 400ms/2段 |
-| Q=1000/P=1000 | 1 | pv-4 | 5260 | 4660 | +600 (+12.9%) | 0 |
-
-对照 2：额度固定 Q=800/P=1000，只切策略：
-
-| 策略 | 预览超时 | 缩图 makespan（该策略基线） | 变慢 | 停跑 |
-| --- | --- | --- | --- | --- |
-| 预览留额 R=200 | 2（pv-4,pv-5） | 6460（基线 4660） | +1800 (+38.6%) | 400ms/2段 |
-| 批任务先用 | 6（全部） | 4200（基线 3400） | +800 (+23.5%) | 800ms/4段 |
-
-### 一个有价值的发现
-
-即使 Q=P=1000（完全不限速、零节流）且用 EDF 预览优先，默认批次里 `pv-4` 仍会超时：截止 ≤1100ms 的 5 个预览（pv-1/2/3/4/5）CPU 需求合计 180+260+200+320+240 = **1200ms > 1100ms 窗口**，单核上物理上不可能全部按时（EDF 下最后一个 pv-4 在 1100ms 时还剩 100ms）。这说明试跑页不仅能调限额，还能暴露**任务到达/截止/工作量本身的容量缺口**——运维应同时考虑放宽截止、削减预览 CPU 量或给容器更多核。页面上把 pv-4 截止改到 1400ms、pv-5 改到 1200ms 后再跑，Q=1000 留额方案即可全部预览按时（可自行在页面验证）。
-
-## 7. 仍未覆盖 / 余项
-
-1. **未在本沙箱实跑 Docker Compose**（环境无 Docker 守护进程与权限）；已用同版本 gunicorn 验证同一入口与全部路由，Compose/ Dockerfile 需在带 Docker 的环境执行一次 `docker compose up --build` 做最终确认。
-2. 前端未做真实浏览器像素级截图比对（用 jsdom 验证了 DOM/交互/数据；视觉样式需人工过一眼）。
-3. 仿真为整数毫秒、确定性模型，不含调度开销、IO/解码、内存带宽与 cgroup 周期对齐误差；真实容器结果通常略差，定位是限额档位的相对试跑而非精确性能预测。
-4. 预留口径采用“硬预留不借用”（预留部分预览用不完也不给缩图）；若后续想模拟“预留可被批任务借用、预览到达再抢占”的弹性口径，可在 `app/simulator.py` 增加策略分支与对应测试。
-5. 页面目前固定两组方案编辑卡（API 支持 1–4 组）；未做结果导出/多场景保存，如需要可加 JSON 导出与历史记录。
+1. **未在本沙箱实跑 Docker Compose**（无 Docker 守护进程与权限）；
+   Compose YAML 已静态解析、Dockerfile 的 gunicorn 入口已用同版本依赖
+   本机实跑验证，需在带 Docker 的环境执行 `docker compose up --build`
+   做最终确认。
+2. 前端未做真实浏览器像素级截图（jsdom 验证 DOM/交互/数据，视觉需人工过一眼）。
+3. 长试跑分页为请求内重新确定性试跑（引擎无随机数、结果严格一致），
+   未做服务端会话缓存；超大周期数翻页每次约 2–3 秒，与单次试跑同量级；
+   若后续要支持更极端输入，可加按提交指纹的结果缓存。
+4. 仿真仍是整数毫秒确定性模型，不含调度开销、IO/解码、内存带宽与 cgroup
+   周期对齐误差；定位是限额档位的相对试跑而非精确性能预测。
+5. 硬预留仍为“不借用”保守口径；弹性预留（可被批任务借用、预览到达再
+   抢占）可在引擎中扩展策略分支。

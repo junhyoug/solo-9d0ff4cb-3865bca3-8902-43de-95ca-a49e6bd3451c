@@ -24,6 +24,20 @@
 剩余工作量、周期剩余额度、周期边界、缩图预留上限、下一个到达/截止事件
 约束。``tests/test_simulator.py`` 里另有一个直白的 1ms 逐拍参考实现，
 并用随机场景证明两者结果一致。
+
+迭代预算与长试跑（2026-12 修复）：
+
+* 主循环不再使用固定 10 万次迭代上限（它会把能完工的长试跑提前截断，
+  例如 6×20000ms 缩图在 P=1 下需要 12 万次迭代）；预算由输入工作量推导
+  （见 :func:`iteration_budget`），对任何校验通过的输入都有可证明的
+  上界，只作为防死循环兜底。
+* 周期记账用紧凑整数数组（下标即周期号），长试跑（十几万个周期）也只
+  占用线性内存；HTTP 首响在周期数超过 ``DETAIL_PAGE_SIZE``(200) 时只带
+  首轮窗口，其余窗口经 ``/api/simulate/detail`` 按方案 + 周期范围拉取，
+  汇总、任务终态与整轮对比始终是全量口径。
+* 硬预留占满全部额度（``reserve == quota``）时缩图结构上永远拿不到
+  CPU，未完成缩图标记为 ``capped`` 且 ``cap_reason=
+  hard_reserve_starvation``，整批完工时刻与额外耗时记为不可得（None）。
 """
 
 from __future__ import annotations
@@ -39,15 +53,53 @@ TYPE_PREVIEW = "preview"
 TYPE_THUMB = "thumb"
 TASK_TYPES = (TYPE_PREVIEW, TYPE_THUMB)
 
-# 安全上限：正常输入远不会触及；触及后未完成任务标记为 capped。
-MAX_LOOP_ITERATIONS = 100_000
-MAX_SIM_TIME_MS = 10**9
+# 长试跑分页：单次响应最多携带的逐周期/停跑明细条数；完整周期数超过该值
+# 时，/api/simulate 只回首轮窗口，其余范围经 /api/simulate/detail 按方案拉取。
+DETAIL_PAGE_SIZE = 200
+
+# 硬预留占满全部额度、缩图永远拿不到 CPU 时，未完成任务的截断原因。
+CAP_REASON_HARD_RESERVE = "hard_reserve_starvation"
+# 理论兜底：由输入工作量推导出的迭代预算仍被超出（正常输入不会发生）。
+CAP_REASON_GUARD = "iteration_guard"
+# 理论兜底：仿真时间超过绝对上限（正常输入不会发生——校验通过的输入
+# 最大可能完工时间约 4.8×10^10 ms，远低于该值）。
+CAP_REASON_TIME = "time_guard"
+
+# 绝对仿真时间兜底，量级远高于任何合法输入的最大可能完工时间
+# （40 任务 × 20000ms，在最重节流 Q=1/P=60000 下约 4.8×10^10 ms）。
+MAX_SIM_TIME_MS = 10**12
 
 # 输入约束（试跑页面向运维手工录入，限制极端值以保证响应速度）。
 MAX_TASKS = 40
 MAX_TIME_MS = 60_000
 MAX_CPU_MS = 20_000
 MAX_PERIOD_MS = 60_000
+
+
+def iteration_budget(total_cpu_ms: int, n_tasks: int) -> int:
+    """由输入规模推导的主循环迭代预算。
+
+    引擎每轮迭代必属以下五类之一，且都有可证明的次数上界（``W`` 为全部
+    任务 CPU 总量，``N`` 为任务数；所有到达/截止事件都落在
+    ``[0, MAX_TIME_MS]`` 内）：
+
+    * 执行块：每块至少消耗 1ms，总执行量恰为 ``W``，故 ≤ ``W`` 次；
+    * 额度耗尽停跑跳：落到周期边界的每次都对应一个额度用满（至少执行过
+      1ms）的周期，≤ ``W`` 次；被截止时刻截断的额外跳 ≤ ``N`` 次；
+    * 无任务可跑的等待跳：每次都落在某个到达/截止事件上，事件一次性
+      消耗，合计 ≤ ``2N`` 次；
+    * 硬预留空转跳：落在事件上的 ≤ ``2N`` 次；纯跨周期边界的空转只会
+      发生在等待未来事件期间，等待总时长 ≤ ``MAX_TIME_MS``，而周期
+      ``P ≥ 1``，故这类跳 ≤ ``MAX_TIME_MS`` 次（事件全部结束后要么继续
+      执行，要么由永久饥饿快路直接结束）；
+    * 截止处理轮次：每个预览至多一次，≤ ``N`` 次。
+
+    合计上界为 ``2W + 6N + MAX_TIME_MS``；预算取 ``5W + 20N +
+    2·MAX_TIME_MS + 1000`` 留出充裕余量。正常输入必然在预算内跑完，
+    预算只作为防死循环兜底，而不再用固定的 10 万次拍脑袋上限把能完工的
+    长试跑提前截断。
+    """
+    return 5 * total_cpu_ms + 20 * n_tasks + 2 * MAX_TIME_MS + 1000
 
 
 class ScenarioError(ValueError):
@@ -207,25 +259,42 @@ def _run_engine(specs: list[dict[str, Any]], *, quota: int, period: int,
             "status": "pending",          # pending | done | timeout | capped
             "finish": None,
             "timeout_at": None,
+            "cap_reason": None,           # capped 时：hard_reserve_starvation / iteration_guard
             "segments": [],               # 已合并的连续执行区间 [start, end)
         })
 
-    quota_used: dict[int, int] = {}       # period index -> 两类合计已用 CPU ms
-    thumb_used: dict[int, int] = {}       # period index -> 缩图已用 CPU ms
+    total_cpu = sum(spec["cpu_ms"] for spec in specs)
+    budget = iteration_budget(total_cpu, len(specs))
+
+    # 周期记账用紧凑数组（下标即周期号），长试跑（如 P=1 时十几万个周期）
+    # 下比“每周期一个字典”省一个数量级以上的内存；对外展示时再窗口化转换。
+    quota_used: list[int] = [0]          # period index -> 两类合计已用 CPU ms
+    thumb_used: list[int] = [0]          # period index -> 缩图已用 CPU ms
     throttle_raw: list[list[int]] = []    # 额度耗尽导致的停跑区间
     events: list[dict[str, Any]] = []
 
     t = 0
     iterations = 0
     capped_by_guard = False
+    cap_reason: str | None = None
 
     while True:
         iterations += 1
-        if iterations > MAX_LOOP_ITERATIONS or t > MAX_SIM_TIME_MS:
+        if t > MAX_SIM_TIME_MS:
             for tk in tasks:
                 if tk["status"] == "pending":
                     tk["status"] = "capped"
+                    tk["cap_reason"] = CAP_REASON_TIME
             capped_by_guard = True
+            cap_reason = CAP_REASON_TIME
+            break
+        if iterations > budget:
+            for tk in tasks:
+                if tk["status"] == "pending":
+                    tk["status"] = "capped"
+                    tk["cap_reason"] = CAP_REASON_GUARD
+            capped_by_guard = True
+            cap_reason = CAP_REASON_GUARD
             break
 
         # 1) 截止时刻到达：预览到期未完成即终止（在任何调度之前）。
@@ -242,20 +311,26 @@ def _run_engine(specs: list[dict[str, Any]], *, quota: int, period: int,
 
         # 永久饥饿快路：硬预留占满整个周期额度（reserve == quota）时，
         # 缩图在任何周期都拿不到 CPU；等预览全部终态后，剩余缩图直接标记
-        # 为模拟截断，避免逐周期空转触碰迭代上限。
+        # 为不可完工，避免逐周期空转。这是输入结构决定的“无法完工”，
+        # 与安全兜底截断区分（cap_reason=hard_reserve_starvation）。
         if (policy == POLICY_PREVIEW_RESERVE and reserve >= quota
                 and all(tk["type"] == TYPE_THUMB
                         for tk in tasks if tk["status"] == "pending")):
             for tk in tasks:
                 if tk["status"] == "pending":
                     tk["status"] = "capped"
+                    tk["cap_reason"] = CAP_REASON_HARD_RESERVE
             capped_by_guard = True
+            cap_reason = CAP_REASON_HARD_RESERVE
             break
 
         p = t // period
         period_start = p * period
         period_end = period_start + period
-        q_used = quota_used.get(p, 0)
+        if p >= len(quota_used):
+            quota_used.extend([0] * (p + 1 - len(quota_used)))
+            thumb_used.extend([0] * (p + 1 - len(thumb_used)))
+        q_used = quota_used[p]
         q_left = quota - q_used
 
         next_deadline = min(
@@ -313,7 +388,7 @@ def _run_engine(specs: list[dict[str, Any]], *, quota: int, period: int,
                 chosen = previews[0] if previews else None
         else:  # POLICY_PREVIEW_RESERVE
             batch_cap = quota - reserve
-            b_used = thumb_used.get(p, 0)
+            b_used = thumb_used[p]
             previews = sorted(
                 (tk for tk in runnable if tk["type"] == TYPE_PREVIEW),
                 key=_edf_key,
@@ -347,7 +422,7 @@ def _run_engine(specs: list[dict[str, Any]], *, quota: int, period: int,
             period_end - t,
         ]
         if chosen["type"] == TYPE_THUMB and policy == POLICY_PREVIEW_RESERVE:
-            caps.append((quota - reserve) - thumb_used.get(p, 0))
+            caps.append((quota - reserve) - thumb_used[p])
         if next_arrival is not None and next_arrival > t:
             caps.append(next_arrival - t)
         if (chosen["type"] == TYPE_PREVIEW and chosen["deadline"] is not None
@@ -360,9 +435,9 @@ def _run_engine(specs: list[dict[str, Any]], *, quota: int, period: int,
         start, end = t, t + chunk
         chosen["remaining"] -= chunk
         chosen["executed"] += chunk
-        quota_used[p] = quota_used.get(p, 0) + chunk
+        quota_used[p] += chunk
         if chosen["type"] == TYPE_THUMB:
-            thumb_used[p] = thumb_used.get(p, 0) + chunk
+            thumb_used[p] += chunk
 
         segs = chosen["segments"]
         if segs and segs[-1][1] == start:
@@ -388,36 +463,54 @@ def _run_engine(specs: list[dict[str, Any]], *, quota: int, period: int,
         else:
             throttle_intervals.append([start, end])
 
-    max_period = max(quota_used.keys(), default=-1)
-    periods = []
-    for p in range(0, max_period + 1):
-        ps, pe = p * period, (p + 1) * period
-        used = quota_used.get(p, 0)
-        b_used = thumb_used.get(p, 0)
-        thr_ms = 0
-        for s, e in throttle_intervals:
-            thr_ms += max(0, min(e, pe) - max(s, ps))
-        periods.append({
-            "index": p,
-            "start_ms": ps,
-            "end_ms": pe,
-            "quota_ms": quota,
-            "used_ms": used,
-            "preview_used_ms": used - b_used,
-            "thumb_used_ms": b_used,
-            "throttle_ms": thr_ms,
-            "utilization_pct": round(100.0 * used / quota, 1) if quota else 0.0,
-        })
+    # 每个周期的节流毫秒数：节流区间按时间排序，用单指针线性归并，
+    # 避免“每个周期 × 每个停跑段”的嵌套扫描（长试跑下两者都可能上万）。
+    throttle_by_period: list[int] = [0] * len(quota_used)
+    ti = 0
+    for interval in throttle_intervals:
+        s, e = interval
+        p_lo = max(0, s // period)
+        p_hi = min(len(quota_used) - 1, (e - 1) // period)
+        for p in range(p_lo, p_hi + 1):
+            ps, pe = p * period, (p + 1) * period
+            throttle_by_period[p] += max(0, min(e, pe) - max(s, ps))
+
+    # 紧凑逐周期记账行：(index, start_ms, end_ms, used, thumb_used, throttle_ms)。
+    # 对外的字典结构由 _period_window 按窗口惰性生成，长试跑不预建十几万字典。
+    period_rows: list[tuple[int, int, int, int, int, int]] = []
+    for p, used in enumerate(quota_used):
+        period_rows.append((
+            p, p * period, (p + 1) * period,
+            used, thumb_used[p], throttle_by_period[p],
+        ))
 
     return {
         "tasks": tasks,
         "throttle_intervals": throttle_intervals,
-        "periods": periods,
+        "period_rows": period_rows,
         "events": events,
         "iterations": iterations,
+        "iteration_budget": budget,
         "capped_by_guard": capped_by_guard,
+        "cap_reason": cap_reason,
         "end_time_ms": t,
     }
+
+
+def _clip_segments(segments: list[list[int]],
+                   lo_ms: int | None, hi_ms: int | None) -> list[list[int]]:
+    """取与时间窗口 [lo_ms, hi_ms) 相交的执行段，裁剪到窗口边界并合并相邻段。"""
+    out: list[list[int]] = []
+    for s, e in segments:
+        cs = s if lo_ms is None else max(s, lo_ms)
+        ce = e if hi_ms is None else min(e, hi_ms)
+        if ce <= cs:
+            continue
+        if out and out[-1][1] == cs:
+            out[-1][1] = ce
+        else:
+            out.append([cs, ce])
+    return out
 
 
 def _public_task(tk: dict[str, Any], baseline_finish: int | None,
@@ -432,12 +525,50 @@ def _public_task(tk: dict[str, Any], baseline_finish: int | None,
         "status": tk["status"],
         "finish_ms": tk["finish"],
         "timeout_ms": tk["timeout_at"],
+        "cap_reason": tk.get("cap_reason"),
         "executed_ms": tk["executed"],
         "remaining_ms": tk["remaining"],
+        "segment_count": len(tk["segments"]),
         "segments": [list(seg) for seg in tk["segments"]],
         "baseline_finish_ms": baseline_finish,
         "baseline_status": baseline_status,
     }
+
+
+def _period_window(period_rows: list[tuple[int, int, int, int, int, int]],
+                   quota: int, offset: int, limit: int) -> list[dict[str, Any]]:
+    """把紧凑周期记账行的 [offset, offset+limit) 切片转成对外字典。"""
+    window = period_rows[offset:offset + limit]
+    periods = []
+    for index, start_ms, end_ms, used, b_used, thr_ms in window:
+        periods.append({
+            "index": index,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "quota_ms": quota,
+            "used_ms": used,
+            "preview_used_ms": used - b_used,
+            "thumb_used_ms": b_used,
+            "throttle_ms": thr_ms,
+            "utilization_pct": round(100.0 * used / quota, 1) if quota else 0.0,
+        })
+    return periods
+
+
+def _throttle_window(intervals: list[list[int]],
+                     lo_ms: int | None, hi_ms: int | None) -> list[list[int]]:
+    """取与时间窗口 [lo_ms, hi_ms) 相交的停跑段并裁剪到窗口边界。
+
+    停跑段的数量与周期数没有一一对应关系（一个周期可能没有停跑，也可能
+    被截止时刻切成多段），因此明细窗口按时间范围而非列表下标过滤。
+    """
+    out: list[list[int]] = []
+    for s, e in intervals:
+        cs = s if lo_ms is None else max(s, lo_ms)
+        ce = e if hi_ms is None else min(e, hi_ms)
+        if ce > cs:
+            out.append([cs, ce])
+    return out
 
 
 def _summarize(public_tasks: list[dict[str, Any]],
@@ -451,6 +582,12 @@ def _summarize(public_tasks: list[dict[str, Any]],
     thumb_done = [t for t in thumbs if t["status"] == "done"]
     thumb_timeout = [t for t in thumbs if t["status"] == "timeout"]
     thumb_capped = [t for t in thumbs if t["status"] == "capped"]
+
+    # 硬预留占满额度导致的永久饥饿：缩图在结构上永远拿不到 CPU，
+    # 整批完工时刻与额外耗时没有定义，统一记为不可得（None）。
+    thumb_starved = any(
+        t.get("cap_reason") == CAP_REASON_HARD_RESERVE for t in thumbs
+    )
 
     # 预览相对截止的余量：完成时刻 - 截止（<=0 表示提前；超时任务记为 0，
     # 因为引擎恰好在截止时刻终止）。
@@ -471,12 +608,13 @@ def _summarize(public_tasks: list[dict[str, Any]],
 
     slowdown_ms = None
     slowdown_pct = None
-    if thumb_makespan is not None and base_thumb_makespan is not None:
+    if (not thumb_starved and thumb_makespan is not None
+            and base_thumb_makespan is not None):
         slowdown_ms = thumb_makespan - base_thumb_makespan
         if base_thumb_makespan > 0:
             slowdown_pct = round(100.0 * slowdown_ms / base_thumb_makespan, 1)
 
-    # 每个缩图任务相对无限制基线的额外耗时。
+    # 每个缩图任务相对无限制基线的额外耗时；不可完工的任务不参与。
     task_slowdown = []
     for t in thumbs:
         if t["status"] == "done" and t["baseline_finish_ms"] is not None \
@@ -500,7 +638,10 @@ def _summarize(public_tasks: list[dict[str, Any]],
         "thumb_done": len(thumb_done),
         "thumb_timeout": len(thumb_timeout),
         "thumb_capped": len(thumb_capped),
-        "thumb_makespan_ms": thumb_makespan,
+        "thumb_starved": thumb_starved,
+        # 只要有缩图不可完工（硬预留饥饿或安全兜底截断），整批就没有
+        # 完工时刻可言；makespan/slowdown 保持 None，前端显示“不可得”。
+        "thumb_makespan_ms": None if thumb_capped else thumb_makespan,
         "baseline_thumb_makespan_ms": base_thumb_makespan,
         "thumb_slowdown_ms": slowdown_ms,
         "thumb_slowdown_pct": slowdown_pct,
@@ -513,7 +654,12 @@ def _summarize(public_tasks: list[dict[str, Any]],
 
 
 def run_profile(specs: list[dict[str, Any]], profile: dict[str, Any]) -> dict[str, Any]:
-    """跑一组方案，并附带“同顺序策略、无限额度”的基线对照。"""
+    """跑一组方案（含“同顺序策略、无限额度”基线），返回全量明细。
+
+    周期数超过 ``DETAIL_PAGE_SIZE`` 的长试跑也在这里完整计算（汇总/终态/
+    紧凑周期记账都是全量口径）；HTTP 首响是否只带首轮窗口由
+    :func:`run_scenario` 经 :func:`_windowed_clone` 切片决定，本函数不做截断。
+    """
     result = _run_engine(
         specs,
         quota=profile["quota_ms"],
@@ -530,6 +676,11 @@ def run_profile(specs: list[dict[str, Any]], profile: dict[str, Any]) -> dict[st
     )
     baseline_by_id = {tk["id"]: tk for tk in baseline["tasks"]}
 
+    period_rows = result["period_rows"]
+    period_count = len(period_rows)
+    throttle_intervals = result["throttle_intervals"]
+    throttle_count = len(throttle_intervals)
+
     public_tasks = [
         _public_task(
             tk,
@@ -538,27 +689,81 @@ def run_profile(specs: list[dict[str, Any]], profile: dict[str, Any]) -> dict[st
         )
         for tk in result["tasks"]
     ]
-    summary = _summarize(public_tasks, result["throttle_intervals"])
+    summary = _summarize(public_tasks, throttle_intervals)
 
     return {
         "profile": deepcopy(profile),
         "tasks": public_tasks,
-        "throttle_intervals": result["throttle_intervals"],
-        "periods": result["periods"],
+        "throttle_intervals": throttle_intervals,
+        "periods": _period_window(period_rows, profile["quota_ms"], 0, period_count),
         "events": result["events"],
         "summary": summary,
+        "detail": {
+            "truncated": False,
+            "period_count": period_count,
+            "throttle_interval_count_total": throttle_count,
+            "page_size": DETAIL_PAGE_SIZE,
+            "offset": 0,
+            "limit": period_count,
+        },
         "engine": {
             "iterations": result["iterations"],
+            "iteration_budget": result["iteration_budget"],
             "capped_by_guard": result["capped_by_guard"],
+            "cap_reason": result["cap_reason"],
             "end_time_ms": result["end_time_ms"],
         },
+        # 仅供同进程窗口切片复用的内部紧凑数据，不进入对外 HTTP 契约；
+        # web 层 jsonify 之前会统一剥离（见 strip_internal）。
+        "_period_rows": period_rows,
+        "_task_rows": public_tasks,
     }
 
 
+def strip_internal(result: dict[str, Any]) -> dict[str, Any]:
+    """剥离只供同进程切片复用的内部键，返回可安全 JSON 出参的结果。
+
+    顶层试跑结果的内部键位于每个 ``runs[]`` 元素上；单方案明细分页结果的
+    内部键位于顶层，两种形态都处理。
+    """
+    result.pop("_period_rows", None)
+    result.pop("_task_rows", None)
+    for run in result.get("runs", []):
+        run.pop("_period_rows", None)
+        run.pop("_task_rows", None)
+    return result
+
+
+def _first_page_window(period_count: int) -> dict[str, int] | None:
+    """周期数超过单页上限时，首响只带第一页（最多 DETAIL_PAGE_SIZE 个周期）。"""
+    if period_count <= DETAIL_PAGE_SIZE:
+        return None
+    return {"offset": 0, "limit": DETAIL_PAGE_SIZE}
+
+
+def _build_run(specs: list[dict[str, Any]], profile: dict[str, Any]
+               ) -> dict[str, Any]:
+    return run_profile(specs, profile)
+
+
 def run_scenario(payload: Any) -> dict[str, Any]:
-    """校验整页提交并试跑全部方案，返回可直接 JSON 序列化的结果。"""
+    """校验整页提交并试跑全部方案，返回可直接 JSON 序列化的结果。
+
+    任何方案的完整周期数超过 ``DETAIL_PAGE_SIZE``（长试跑）时，该方案首响
+    只携带首轮窗口的逐周期/停跑/执行段明细；整轮对照（comparison）、任务
+    终态与汇总始终全量。其余窗口由 :func:`run_scenario_detail` 按需返回。
+    引擎每组方案只跑一遍：先取全量结果，窗口化出参只是对紧凑记账做切片。
+    """
     tasks, profiles = parse_scenario(payload)
-    runs = [run_profile(tasks, profile) for profile in profiles]
+    runs: list[dict[str, Any]] = []
+    for profile in profiles:
+        full = _build_run(tasks, profile)
+        window = _first_page_window(full["detail"]["period_count"])
+        if window is None:
+            runs.append(full)
+        else:
+            # 同一份引擎结果按首窗切片，不重跑引擎、也不再算基线。
+            runs.append(_windowed_clone(full, profile, window))
 
     comparison = []
     for run in runs:
@@ -576,7 +781,7 @@ def run_scenario(payload: Any) -> dict[str, Any]:
                 "preview_total", "preview_done", "preview_timeout",
                 "preview_capped", "preview_min_margin_ms",
                 "preview_last_resolve_ms", "thumb_total", "thumb_done",
-                "thumb_capped", "thumb_makespan_ms",
+                "thumb_capped", "thumb_starved", "thumb_makespan_ms",
                 "baseline_thumb_makespan_ms", "thumb_slowdown_ms",
                 "thumb_slowdown_pct", "throttled_ms",
                 "throttle_interval_count", "capped",
@@ -589,3 +794,86 @@ def run_scenario(payload: Any) -> dict[str, Any]:
         "runs": runs,
         "comparison": comparison,
     }
+
+
+def _windowed_clone(full_run: dict[str, Any], profile: dict[str, Any],
+                    window: dict[str, int]) -> dict[str, Any]:
+    """把一份全量 run 结果按周期窗口重新出参（不重跑引擎）。
+
+    全量 run 内部保留紧凑周期行（``_period_rows``）。窗口由周期下标
+    ``[offset, offset+limit)`` 确定时间范围 ``[lo_ms, hi_ms)``，逐周期记账
+    按下标切片，执行段与停跑段按时间范围相交裁剪（后两者与周期没有一一
+    对应关系，不能按下标切）。
+    """
+    offset, limit = window["offset"], window["limit"]
+    period_rows = full_run["_period_rows"]
+    period_count = len(period_rows)
+    first = period_rows[offset] if offset < period_count else None
+    last_row = period_rows[min(offset + limit, period_count) - 1] \
+        if offset < period_count else None
+    lo_ms = first[1] if first else None
+    hi_ms = last_row[2] if last_row else None
+
+    tasks_out = []
+    for tk in full_run["_task_rows"]:
+        item = dict(tk)
+        item["segments"] = _clip_segments(tk["segments"], lo_ms, hi_ms)
+        tasks_out.append(item)
+
+    throttle_window = _throttle_window(full_run["throttle_intervals"], lo_ms, hi_ms)
+    return {
+        "profile": deepcopy(profile),
+        "tasks": tasks_out,
+        "throttle_intervals": throttle_window,
+        "periods": _period_window(period_rows, profile["quota_ms"], offset, limit),
+        "events": [],
+        "summary": full_run["summary"],
+        "detail": {
+            "truncated": True,
+            "period_count": period_count,
+            "throttle_interval_count_total":
+                full_run["detail"]["throttle_interval_count_total"],
+            "throttle_interval_count_window": len(throttle_window),
+            "page_size": DETAIL_PAGE_SIZE,
+            "offset": offset,
+            "limit": limit,
+            "window_start_ms": lo_ms,
+            "window_end_ms": hi_ms,
+        },
+        "engine": full_run["engine"],
+    }
+
+
+def run_scenario_detail(payload: Any, profile_id: str,
+                        offset: int, limit: int) -> dict[str, Any]:
+    """长试跑明细按方案 + 周期范围分页（每次最多 ``DETAIL_PAGE_SIZE`` 个周期）。
+
+    复用该次试跑提交的同一批任务与方案（请求体原样携带），重新确定性试跑后
+    只返回窗口内的逐周期记账、停跑时段与执行段；任务终态/汇总是全量口径。
+    """
+    tasks, profiles = parse_scenario(payload)
+    if limit <= 0 or limit > DETAIL_PAGE_SIZE:
+        raise ScenarioError(
+            f"每次最多加载 {DETAIL_PAGE_SIZE} 个周期（当前 limit={limit}）"
+        )
+    if offset < 0:
+        raise ScenarioError("周期范围起点 offset 不能为负")
+    profile = next((p for p in profiles if p["id"] == profile_id), None)
+    if profile is None:
+        raise ScenarioError(f"本次试跑提交的方案中没有 id={profile_id!r}")
+
+    full = _build_run(tasks, profile)
+    period_count = full["detail"]["period_count"]
+    if offset > period_count:
+        raise ScenarioError(
+            f"周期范围起点 {offset} 超出总周期数 {period_count}"
+        )
+    run = _windowed_clone(full, profile, {"offset": offset, "limit": limit})
+    run["detail"].update({
+        "profile_id": profile_id,
+        "has_next": offset + limit < period_count,
+        "has_prev": offset > 0,
+        "next_offset": offset + limit if offset + limit < period_count else None,
+        "prev_offset": max(0, offset - DETAIL_PAGE_SIZE) if offset > 0 else None,
+    })
+    return run

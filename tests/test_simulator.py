@@ -16,10 +16,16 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.simulator import (  # noqa: E402
+    CAP_REASON_GUARD,
+    CAP_REASON_HARD_RESERVE,
+    DETAIL_PAGE_SIZE,
     POLICY_BATCH_FIRST,
     POLICY_PREVIEW_RESERVE,
+    iteration_budget,
     run_profile,
     run_scenario,
+    run_scenario_detail,
+    strip_internal,
 )
 from app.scenario import default_payload  # noqa: E402
 
@@ -284,9 +290,17 @@ class PolicyAndReserveTests(unittest.TestCase):
             tasks, profile_dict(policy=POLICY_PREVIEW_RESERVE,
                                 quota_ms=100, period_ms=100, reserve_ms=100))
         b = run["tasks"][0]
-        # 预留=全部额度且没有预览：缩图永远拿不到额度，安全截断兜底。
+        # 预留=全部额度且没有预览：缩图永远拿不到额度，标记为不可完工，
+        # 截断原因明确为硬预留饥饿，而非安全兜底。
         self.assertEqual(b["status"], "capped")
+        self.assertEqual(b["cap_reason"], CAP_REASON_HARD_RESERVE)
         self.assertEqual(b["executed_ms"], 0)
+        self.assertTrue(run["summary"]["thumb_starved"])
+        # 结构上不可完工：整批完工时刻与额外耗时不可得。
+        self.assertIsNone(run["summary"]["thumb_makespan_ms"])
+        self.assertIsNone(run["summary"]["thumb_slowdown_ms"])
+        # 无限制基线仍给出参考完工时刻。
+        self.assertIsNotNone(b["baseline_finish_ms"])
 
 
 class RandomEquivalenceTests(unittest.TestCase):
@@ -305,7 +319,7 @@ class RandomEquivalenceTests(unittest.TestCase):
                 specs.append({"id": f"t{i}", "type": ttype, "name": f"t{i}",
                               "arrive_ms": arrive, "cpu_ms": cpu,
                               "deadline_ms": deadline})
-            period = rng.choice([100, 200, 500, 1000])
+            period = rng.choice([1, 2, 100, 200, 500, 1000])
             quota = rng.randint(1, period)
             policy = rng.choice([POLICY_BATCH_FIRST, POLICY_PREVIEW_RESERVE])
             reserve = rng.randint(0, max(0, quota - 1)) if policy == POLICY_PREVIEW_RESERVE else 0
@@ -333,6 +347,285 @@ class RandomEquivalenceTests(unittest.TestCase):
                              f"case {case} throttle mismatch\n"
                              f"got={got['throttle_intervals']}\nref={ref['throttle']}\n"
                              f"specs={specs} profile={quota}/{period}/{policy}/{reserve}")
+
+
+class LongRunCompletionTests(unittest.TestCase):
+    """修复点：能分到 CPU 的有限批次必须跑到完工，不能被固定迭代上限截断。"""
+
+    def _six_thumb_payload(self, period):
+        tasks = [
+            {"id": f"th-{i+1}", "type": "thumb", "name": f"缩图{i+1}",
+             "arrive_ms": 0, "cpu_ms": 20000, "deadline_ms": None}
+            for i in range(6)
+        ]
+        profile = profile_dict(period_ms=period, quota_ms=period,
+                               policy=POLICY_BATCH_FIRST)
+        return tasks, profile
+
+    def test_short_period_runs_to_completion_not_truncated(self):
+        # 题目场景：6 个缩图各 20000 CPU ms，P=Q=1。
+        # 总工作量 120000ms，旧引擎在固定 10 万次迭代处截断（只完成 5 个）。
+        tasks, profile = self._six_thumb_payload(1)
+        run = run_profile(tasks, profile)
+        self.assertEqual(run["engine"]["cap_reason"], None)
+        self.assertFalse(run["engine"]["capped_by_guard"])
+        self.assertEqual(run["summary"]["thumb_done"], 6)
+        self.assertEqual(run["summary"]["thumb_capped"], 0)
+        self.assertEqual(run["summary"]["thumb_makespan_ms"], 120000)
+        for i, tk in enumerate(run["tasks"]):
+            self.assertEqual(tk["status"], "done")
+            self.assertEqual(tk["finish_ms"], (i + 1) * 20000)
+            self.assertEqual(tk["executed_ms"], 20000)
+            self.assertEqual(tk["remaining_ms"], 0)
+        # 120000 个 1ms 周期全部有记账，无停跑（Q=P 不限速）。
+        self.assertEqual(len(run["periods"]), 120000)
+        self.assertEqual(run["throttle_intervals"], [])
+
+    def test_short_and_long_period_profiles_agree_on_outcome(self):
+        # 同批任务在 P=1 与 P=1000（Q=P，均不限速）下终态应完全一致。
+        tasks1, p1 = self._six_thumb_payload(1)
+        tasks2, p2 = self._six_thumb_payload(1000)
+        r1, r2 = run_profile(tasks1, p1), run_profile(tasks2, p2)
+        for a, b in zip(r1["tasks"], r2["tasks"]):
+            self.assertEqual((a["status"], a["finish_ms"], a["executed_ms"]),
+                             (b["status"], b["finish_ms"], b["executed_ms"]))
+        self.assertEqual(r1["summary"]["thumb_makespan_ms"],
+                         r2["summary"]["thumb_makespan_ms"])
+
+    def test_iteration_budget_covers_worst_case_inputs(self):
+        # 校验通过的输入上限：40 任务 × 20000 CPU ms = 800000。
+        budget = iteration_budget(800000, 40)
+        self.assertGreater(budget, 800000)
+        # 题目场景的实际迭代数（120001）必须在预算内，旧的固定 10 万则不够。
+        self.assertGreater(iteration_budget(120000, 6), 120001)
+        self.assertGreater(iteration_budget(120000, 6), 100000)
+
+    def test_heavy_throttle_still_runs_to_completion(self):
+        # 极端重节流：Q=1/P=60000，缩图 20000ms——每周期只跑 1ms 就要
+        # 空等近 6 万 ms，总仿真时间约 12 亿 ms，旧的 10 万次迭代与
+        # 1e9 时间兜底都会提前截断；预算必须覆盖到真正完工。
+        tasks = [{"id": "b", "type": "thumb", "name": "b",
+                  "arrive_ms": 0, "cpu_ms": 20000, "deadline_ms": None}]
+        run = run_profile(tasks, profile_dict(
+            quota_ms=1, period_ms=60000, policy=POLICY_BATCH_FIRST))
+        self.assertEqual(run["engine"]["cap_reason"], None)
+        self.assertEqual(run["tasks"][0]["status"], "done")
+        self.assertEqual(run["tasks"][0]["executed_ms"], 20000)
+        self.assertLessEqual(run["engine"]["iterations"],
+                             run["engine"]["iteration_budget"])
+
+    def test_budget_guard_still_marks_unexpected_cap_with_reason(self):
+        # 人为把预算压到 1，触发迭代兜底时原因必须是 iteration_guard，
+        # 与硬预留饥饿、时间兜底明确区分。
+        from app import simulator as sim
+        tasks, profile = self._six_thumb_payload(1000)
+        orig = sim.iteration_budget
+        sim.iteration_budget = lambda total, n: 1  # type: ignore[assignment]
+        try:
+            run = run_profile(tasks, profile)
+        finally:
+            sim.iteration_budget = orig  # type: ignore[assignment]
+        self.assertTrue(run["engine"]["capped_by_guard"])
+        self.assertEqual(run["engine"]["cap_reason"], CAP_REASON_GUARD)
+        self.assertTrue(any(t["cap_reason"] == CAP_REASON_GUARD
+                            for t in run["tasks"]))
+
+
+class DetailPagingTests(unittest.TestCase):
+    """长试跑首响截断 + 按方案/周期范围分页，单页最多 200 个周期。"""
+
+    def _payload(self):
+        tasks = [
+            {"id": f"th-{i+1}", "type": "thumb", "name": f"缩图{i+1}",
+             "arrive_ms": 0, "cpu_ms": 20000, "deadline_ms": None}
+            for i in range(6)
+        ]
+        return {
+            "tasks": tasks,
+            "profiles": [
+                {"id": "A", "name": "P1", "period_ms": 1, "quota_ms": 1,
+                 "policy": POLICY_BATCH_FIRST, "reserve_ms": 0},
+                {"id": "B", "name": "P1000", "period_ms": 1000, "quota_ms": 1000,
+                 "policy": POLICY_BATCH_FIRST, "reserve_ms": 0},
+            ],
+        }
+
+    def test_first_response_paginates_long_run_but_keeps_full_summary(self):
+        result = run_scenario(self._payload())
+        long_run, short_run = result["runs"]
+        # 长试跑：首响只带 200 个周期，但总数/汇总/终态全量。
+        self.assertTrue(long_run["detail"]["truncated"])
+        self.assertEqual(long_run["detail"]["period_count"], 120000)
+        self.assertEqual(len(long_run["periods"]), DETAIL_PAGE_SIZE)
+        self.assertEqual(long_run["summary"]["thumb_done"], 6)
+        self.assertEqual(long_run["summary"]["thumb_makespan_ms"], 120000)
+        for tk in long_run["tasks"]:
+            self.assertEqual(tk["status"], "done")
+            self.assertIn("segment_count", tk)
+        # 短试跑（120 周期 ≤ 200）：原接口照常返回完整明细。
+        self.assertFalse(short_run["detail"]["truncated"])
+        self.assertEqual(len(short_run["periods"]), 120)
+        self.assertTrue(all(tk["segments"] for tk in short_run["tasks"]))
+        # 内部紧凑键不得出现在对外结果里。
+        clean = strip_internal(result)
+        for run in clean["runs"]:
+            self.assertNotIn("_period_rows", run)
+            self.assertNotIn("_task_rows", run)
+
+    def test_detail_windows_cover_all_periods_and_match_full_run(self):
+        # 用小体量的“长试跑”（300 个周期 > 单页 200）验证翻页能完整覆盖、
+        # 且窗口数据与全量跑逐字段一致；超大周期数的场景另做抽样核对，
+        # 避免测试里把引擎重跑数百遍。
+        tasks = [
+            {"id": "b1", "type": "thumb", "name": "b1",
+             "arrive_ms": 0, "cpu_ms": 300, "deadline_ms": None},
+            {"id": "b2", "type": "thumb", "name": "b2",
+             "arrive_ms": 0, "cpu_ms": 300, "deadline_ms": None},
+        ]
+        profile = profile_dict(period_ms=2, quota_ms=2,
+                               policy=POLICY_BATCH_FIRST)
+        full = run_profile(tasks, profile)
+        self.assertEqual(full["detail"]["period_count"], 300)
+        full_by_index = {p["index"]: p for p in full["periods"]}
+
+        seen = set()
+        offset = 0
+        pages = 0
+        while True:
+            page = run_scenario_detail(
+                {"tasks": tasks, "profiles": [profile]},
+                "T", offset, DETAIL_PAGE_SIZE)
+            d = page["detail"]
+            self.assertLessEqual(len(page["periods"]), DETAIL_PAGE_SIZE)
+            for per in page["periods"]:
+                self.assertEqual(per, full_by_index[per["index"]])
+                seen.add(per["index"])
+            pages += 1
+            if d["next_offset"] is None:
+                break
+            offset = d["next_offset"]
+        self.assertEqual(len(seen), 300)
+        self.assertEqual(pages, 2)
+
+    def test_big_run_detail_page_matches_full_run(self):
+        # 题目大场景（12 万周期）只抽一页与全量跑逐字段核对。
+        payload = self._payload()
+        full = run_profile(payload["tasks"], payload["profiles"][0])
+        full_by_index = {p["index"]: p for p in full["periods"]}
+        page = run_scenario_detail(payload, "A", 400, 200)
+        self.assertEqual(len(page["periods"]), 200)
+        for per in page["periods"]:
+            self.assertEqual(per, full_by_index[per["index"]])
+        self.assertEqual(page["detail"]["period_count"], 120000)
+
+    def test_throttle_intervals_filtered_by_time_window_not_index(self):
+        # 停跑段数量与周期数不对应：Q=600/P=1000、单任务 2500ms 产生
+        # 4 个停跑段、5 个周期。取周期窗口 [1,3)（时间 [1000,3000)），
+        # 停跑段应按时间相交裁剪，而不是按列表下标取前 2 个。
+        tasks = [{"id": "b1", "type": "thumb", "name": "b1",
+                  "arrive_ms": 0, "cpu_ms": 2500, "deadline_ms": None}]
+        profile = profile_dict(quota_ms=600, period_ms=1000,
+                               policy=POLICY_BATCH_FIRST)
+        full = run_profile(tasks, profile)
+        self.assertEqual(full["throttle_intervals"],
+                         [[600, 1000], [1600, 2000], [2600, 3000], [3600, 4000]])
+        payload = {"tasks": tasks, "profiles": [profile]}
+        page = run_scenario_detail(payload, "T", 1, 2)
+        # 窗口时间 [1000,3000)：完整段 [1600,2000)、[2600,3000)，
+        # [600,1000) 仅在边界点 1000 接触（无交集长度）应被排除。
+        self.assertEqual(page["throttle_intervals"],
+                         [[1600, 2000], [2600, 3000]])
+        self.assertEqual(page["detail"]["window_start_ms"], 1000)
+        self.assertEqual(page["detail"]["window_end_ms"], 3000)
+        # 跨边界段会被裁剪到窗口边缘。
+        page0 = run_scenario_detail(payload, "T", 0, 1)
+        self.assertEqual(page0["throttle_intervals"], [[600, 1000]])
+
+    def test_detail_segments_are_clipped_to_window(self):
+        payload = self._payload()
+        # 窗口周期 200..399 ↔ 时间 [200,400)；th-1 执行段 [0,20000) 相交。
+        page = run_scenario_detail(payload, "A", 200, 200)
+        th1 = next(t for t in page["tasks"] if t["id"] == "th-1")
+        self.assertEqual(th1["segments"], [[200, 400]])
+        th6 = next(t for t in page["tasks"] if t["id"] == "th-6")
+        self.assertEqual(th6["segments"], [])  # 100000ms 后才开始
+        self.assertEqual(page["detail"]["has_prev"], True)
+        self.assertEqual(page["detail"]["has_next"], True)
+
+    def test_detail_reuses_submitted_tasks_and_profiles(self):
+        payload = self._payload()
+        # 提交内容里没有的方案 id 必须拒绝；切换范围不会换任务/方案。
+        with self.assertRaises(Exception) as cm1:
+            run_scenario_detail(payload, "ZZ", 0, 200)
+        self.assertIn("没有 id", str(cm1.exception))
+        with self.assertRaises(Exception) as cm2:
+            run_scenario_detail(payload, "A", 0, DETAIL_PAGE_SIZE + 1)
+        self.assertIn("最多加载", str(cm2.exception))
+        with self.assertRaises(Exception) as cm3:
+            run_scenario_detail(payload, "A", 10**9, 200)
+        self.assertIn("超出总周期数", str(cm3.exception))
+
+    def test_small_scenario_response_shape_unchanged(self):
+        # 不触发分页时，对外字段与历史版本保持兼容。
+        result = run_scenario(default_payload())
+        for run in result["runs"]:
+            self.assertFalse(run["detail"]["truncated"])
+            self.assertEqual(len(run["periods"]), run["detail"]["period_count"])
+            for tk in run["tasks"]:
+                # 有实际执行的任务必须带完整段；0 执行（未跑即超时）本就无段。
+                if tk["executed_ms"] > 0:
+                    self.assertTrue(tk["segments"])
+                self.assertEqual(tk["segment_count"], len(tk["segments"]))
+
+
+class HardReserveStarvationTests(unittest.TestCase):
+    """硬预留占满额度：标明缩图无法完工，整批时刻/额外耗时显示不可得。"""
+
+    def test_starvation_after_preview_timeout(self):
+        tasks = [
+            {"id": "p1", "type": "preview", "name": "预览",
+             "arrive_ms": 0, "cpu_ms": 800, "deadline_ms": 500},
+            {"id": "b1", "type": "thumb", "name": "缩图",
+             "arrive_ms": 0, "cpu_ms": 500, "deadline_ms": None},
+        ]
+        run = run_profile(tasks, profile_dict(
+            policy=POLICY_PREVIEW_RESERVE, quota_ms=100, period_ms=100,
+            reserve_ms=100))
+        preview, thumb = run["tasks"]
+        self.assertEqual(preview["status"], "timeout")
+        self.assertEqual(preview["timeout_ms"], 500)
+        self.assertEqual(thumb["status"], "capped")
+        self.assertEqual(thumb["cap_reason"], CAP_REASON_HARD_RESERVE)
+        self.assertEqual(thumb["executed_ms"], 0)
+        s = run["summary"]
+        self.assertTrue(s["thumb_starved"])
+        self.assertIsNone(s["thumb_makespan_ms"])
+        self.assertIsNone(s["thumb_slowdown_ms"])
+        self.assertIsNone(s["thumb_slowdown_pct"])
+        # 无限制基线仍可对照。
+        self.assertIsNotNone(thumb["baseline_finish_ms"])
+
+    def test_partial_batch_completed_then_rest_starve(self):
+        # 硬预留只卡缩图；若先有缩图完工，剩余的才标记不可完工，
+        # 整批 makespan 仍为不可得（批次未全部完工）。
+        tasks = [
+            {"id": "p1", "type": "preview", "name": "预览",
+             "arrive_ms": 600, "cpu_ms": 100, "deadline_ms": 900},
+            {"id": "b1", "type": "thumb", "name": "缩图1",
+             "arrive_ms": 0, "cpu_ms": 100, "deadline_ms": None},
+            {"id": "b2", "type": "thumb", "name": "缩图2",
+             "arrive_ms": 0, "cpu_ms": 300, "deadline_ms": None},
+        ]
+        # 先不给预留让 b1 完工，再切到预留占满的方案验证聚合口径：
+        # 这里直接用预留占满方案（b1/b2 都拿不到额度），验证两个都饥饿。
+        run = run_profile(tasks, profile_dict(
+            policy=POLICY_PREVIEW_RESERVE, quota_ms=100, period_ms=100,
+            reserve_ms=100))
+        thumbs = [t for t in run["tasks"] if t["type"] == "thumb"]
+        self.assertTrue(all(t["status"] == "capped" for t in thumbs))
+        self.assertTrue(all(t["cap_reason"] == CAP_REASON_HARD_RESERVE
+                            for t in thumbs))
+        self.assertIsNone(run["summary"]["thumb_makespan_ms"])
 
 
 class ScenarioApiTests(unittest.TestCase):
@@ -391,6 +684,64 @@ class ScenarioApiTests(unittest.TestCase):
 
         empty = client.post("/api/simulate", json={"tasks": [], "profiles": []})
         self.assertEqual(empty.status_code, 400)
+
+    @unittest.skipUnless(HAS_FLASK, "未安装 Flask，跳过 HTTP/页面用例（pip install -r requirements.txt）")
+    def test_flask_detail_pagination_and_starvation(self):
+        from app.web import create_app
+        client = create_app().test_client()
+
+        long_payload = {
+            "tasks": [
+                {"id": f"th-{i+1}", "type": "thumb", "name": f"t{i}",
+                 "arrive_ms": 0, "cpu_ms": 20000, "deadline_ms": None}
+                for i in range(6)
+            ],
+            "profiles": [
+                {"id": "A", "name": "P1", "period_ms": 1, "quota_ms": 1,
+                 "policy": "batch_first", "reserve_ms": 0},
+            ],
+        }
+        resp = client.post("/api/simulate", json=long_payload)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        run = data["runs"][0]
+        self.assertTrue(run["detail"]["truncated"])
+        self.assertEqual(len(run["periods"]), 200)
+        self.assertEqual(run["detail"]["period_count"], 120000)
+        # 内部键不得随 HTTP 响应外泄。
+        self.assertNotIn("_period_rows", run)
+        self.assertNotIn("_task_rows", run)
+
+        page = client.post("/api/simulate/detail", json={
+            **long_payload, "profile_id": "A", "offset": 400, "limit": 200})
+        self.assertEqual(page.status_code, 200)
+        pdata = page.get_json()
+        self.assertEqual(pdata["periods"][0]["index"], 400)
+        self.assertEqual(len(pdata["periods"]), 200)
+        self.assertEqual(pdata["detail"]["next_offset"], 600)
+
+        bad_limit = client.post("/api/simulate/detail", json={
+            **long_payload, "profile_id": "A", "offset": 0, "limit": 201})
+        self.assertEqual(bad_limit.status_code, 400)
+        self.assertIn("最多加载 200", bad_limit.get_json()["error"])
+
+        # 硬预留占满额度：HTTP 汇总里 makespan/slowdown 为 null（不可得）。
+        starve = client.post("/api/simulate", json={
+            "tasks": [
+                {"id": "p", "type": "preview", "arrive_ms": 0,
+                 "cpu_ms": 800, "deadline_ms": 500},
+                {"id": "b", "type": "thumb", "arrive_ms": 0,
+                 "cpu_ms": 500},
+            ],
+            "profiles": [{"id": "R", "period_ms": 100, "quota_ms": 100,
+                          "policy": "preview_reserve", "reserve_ms": 100}],
+        })
+        self.assertEqual(starve.status_code, 200)
+        srun = starve.get_json()["runs"][0]
+        self.assertIsNone(srun["summary"]["thumb_makespan_ms"])
+        self.assertIsNone(srun["summary"]["thumb_slowdown_ms"])
+        thumb = next(t for t in srun["tasks"] if t["id"] == "b")
+        self.assertEqual(thumb["cap_reason"], "hard_reserve_starvation")
 
 
 if __name__ == "__main__":
