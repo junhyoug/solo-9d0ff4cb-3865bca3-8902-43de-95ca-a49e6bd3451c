@@ -1,0 +1,17 @@
+services:
+  preview-cpu-trial:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gsb/preview-cpu-trial:latest
+    container_name: preview-cpu-trial
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    # 仿真在请求内完成，页面容器本身不模拟那套 CPU 限额；
+    # 如需给 Web 进程也加真实限额做对照，可取消下面注释（Compose v2 生效）。
+    # deploy:
+    #   resources:
+    #     limits:
+    #       cpus: "1.0"
+    #       memory: 256M

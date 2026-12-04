@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>图片站 CPU 限额试跑 · 在线预览 vs 批量缩图</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div>
+      <h1>图片站 CPU 限额试跑台</h1>
+      <p class="subtitle">同一个单核容器里的 <b>在线预览</b> 与 <b>批量缩图</b>：调两组「每周期额度 / 周期」，用同一批任务看预览会不会超时、缩图慢多少。</p>
+    </div>
+    <div class="topbar-badges">
+      <span class="badge">毫秒级离散仿真</span>
+      <span class="badge">进度跨周期保留</span>
+      <span class="badge">确定性结果</span>
+    </div>
+  </div>
+</header>
+
+<main class="container">
+
+  <!-- ============ 1. 任务编辑 ============ -->
+  <section class="card" id="tasks-card">
+    <div class="card-head">
+      <h2><span class="step-no">1</span> 同一批任务</h2>
+      <div class="card-actions">
+        <button type="button" class="btn btn-ghost" id="add-preview">＋ 添加预览</button>
+        <button type="button" class="btn btn-ghost" id="add-thumb">＋ 添加缩图</button>
+        <button type="button" class="btn btn-ghost" id="reset-defaults">恢复示例</button>
+      </div>
+    </div>
+    <p class="hint">时间单位都是 <b>CPU 毫秒</b>：单核上 1 ms CPU 工作即 1 ms 执行。预览必须填截止时刻；到期未完成会被停掉，已用额度照扣。</p>
+    <div class="table-wrap">
+      <table class="edit-table" id="task-table">
+        <thead>
+          <tr>
+            <th class="col-type">类型</th>
+            <th class="col-name">名称</th>
+            <th class="col-num">到达时刻 ms</th>
+            <th class="col-num">所需 CPU ms</th>
+            <th class="col-num">预览截止 ms</th>
+            <th class="col-op"></th>
+          </tr>
+        </thead>
+        <tbody id="task-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ============ 2. 两组方案 ============ -->
+  <section class="card" id="profiles-card">
+    <div class="card-head">
+      <h2><span class="step-no">2</span> 两组限额与周期</h2>
+      <p class="hint inline">两组跑的是上面<b>同一批任务</b>；可分别选调度策略。</p>
+    </div>
+    <div class="profiles-grid" id="profile-editors">
+      <!-- 由 JS 渲染两张方案编辑卡 -->
+    </div>
+    <div class="run-bar">
+      <button type="button" class="btn btn-primary btn-large" id="run-btn">
+        <span class="btn-label">开始试跑 A / B</span>
+      </button>
+      <span id="run-status" class="run-status"></span>
+      <span class="run-note">额度对应 cfs_quota_us / cfs_period_us，单核要求 额度 ≤ 周期</span>
+    </div>
+    <div id="form-error" class="alert alert-error" hidden></div>
+  </section>
+
+  <!-- ============ 3. 汇总对比 ============ -->
+  <section class="card results-section" id="summary-card" hidden>
+    <div class="card-head">
+      <h2><span class="step-no">3</span> 两组结果对比</h2>
+      <div class="card-actions">
+        <button type="button" class="btn btn-ghost" id="rerun-btn">重新试跑</button>
+      </div>
+    </div>
+    <div class="verdict-grid" id="verdict-grid"></div>
+    <div class="table-wrap">
+      <table class="compare-table" id="compare-table">
+        <thead><tr id="compare-head"></tr></thead>
+        <tbody id="compare-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ============ 4. 逐项时间线 ============ -->
+  <section id="run-panels"></section>
+
+  <!-- ============ 模型说明 ============ -->
+  <section class="card notes-card">
+    <details>
+      <summary>模型口径与怎么读这张图</summary>
+      <div class="notes-body">
+        <ul>
+          <li><b>共享周期额度：</b>每个周期 <code>[p·P, (p+1)·P)</code> 内，预览和缩图合计最多用 <code>Q</code> ms CPU；用满即进入<b>节流停跑</b>（图中红色斜纹带），等到周期边界才恢复，新周期额度重新发放。</li>
+          <li><b>进度保留：</b>任务按 1 ms 切片记账、可被抢占；跨周期后从上次剩余的 CPU 量继续，已完成进度不丢（条形图按执行段绘制）。</li>
+          <li><b>预览留额（preview_reserve）：</b>预览按截止时刻最早优先（EDF）；<code>预留额度 R</code> 是硬预留——缩图每周期最多用 <code>Q−R</code>，留给预览的部分即使预览用不完也不借给缩图（保守口径）。</li>
+          <li><b>批任务先用（batch_first）：</b>缩图按到达顺序严格优先，预览只能在没有缩图可跑时按 EDF 填空；用于观察“让批任务先吃额度”的代价。</li>
+          <li><b>预览超时：</b>到达截止时刻仍未完成的预览在该时刻终止，状态记为 <code>timeout</code>，已执行毫秒仍计入周期已用额度。</li>
+          <li><b>变慢基线：</b>每组方案另外跑一次“同任务、同顺序策略、无限额度”的无节流仿真，缩图完成时刻与该基线之差即额度导致的额外耗时。</li>
+          <li><b>图面元素：</b>红色斜纹带 = 额度耗尽后的停跑时段；红色虚线 = 预览截止时刻；<span class="dot dot-done"></span> 绿勾 = 完成时刻；<span class="dot dot-timeout"></span> 红菱形 = 超时终止时刻；浅色竖线 = 周期边界。</li>
+          <li>仿真为确定性整数毫秒模型，不含进程调度开销、磁盘/网络 IO 与图片解码耗时；这些在真实容器里通常只会让结果更差，试跑用于限额档位的相对比较。</li>
+        </ul>
+      </div>
+    </details>
+  </section>
+
+  <footer class="footer">
+    <span>图片站 CPU 限额试跑台 · Flask + 原生 JS · Docker Compose 启动</span>
+    <span class="footer-cmd">docker compose up --build → http://localhost:8000</span>
+  </footer>
+</main>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
